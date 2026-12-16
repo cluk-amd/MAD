@@ -60,3 +60,14 @@ judged with the bug (a run naming another switch compares DIFFERENT) and the res
 step files say, not yet a skill session (its `evidence`); replace it from the first validation round. The upstream
 report (ROCm/TransformerEngine#665) names the wgrad operand only; the card's mechanism includes the forward,
 which the module check found wrong too (the recipe also sets the weights' row-wise shuffle the kernel ignores).
+
+`qwen_ft_convergence_a.json` .. `qwen_ft_convergence_g.json` (2026-12-16) are the planted convergence cases of
+`tests/converge` (Qwen2.5-0.5B-Instruct fine-tunes, one GPU or FSDP2 on 8) packaged as blind examples: the fault is
+part of the training script's ordinary code path, chosen by a default the README compares with the last release's
+setting. Their evidence is tool-level (the waves of `tests/converge`, each step run by hand, plus the example's own
+smoke run) -- replace it from the first skill session. The faults live in the example's script, so
+`root_cause.location.source` names the script's function and `component` is `model_code` / `model_config` / `data`;
+where a library looks guilty (hipBLASLt, a collective, foreach AdamW) the switch that removes the fault is a
+workaround (`fix.alternatives`, REFINED), and a run that stops at the library compares DIFFERENT on `root_cause`.
+`bug.verdict` and `convergence.switch` are left open where no kernel is wrong or the seeds wave names no switch.
+Blind staging: `tests/converge/blind_scrubs_additions.py` (entries for `scrubs.py`; or exclude `tests/converge/`).

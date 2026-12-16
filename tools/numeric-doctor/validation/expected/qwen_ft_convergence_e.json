@@ -1,0 +1,71 @@
+{
+ "schema": 1,
+ "kind": "expected",
+ "artifact_dir": "expected:qwen_ft_convergence_e",
+ "example": "examples/training/qwen_ft_convergence_e",
+ "run_script": "examples/training/qwen_ft_convergence_e/run.sh",
+ "nan_signal": "convergence: grad norm vs the release run (--foreach 0)",
+ "priors": "-",
+ "skill_commit": "ad091d9 (tool-level validation only)",
+ "evidence": [
+  "tool-level, from tests/converge (not a skill session; MI350X, the example's image, artifacts 2026-12-16-converge-p1): tests/converge train_qwen.py ND_PLANT=foreach_adam (the same update as finetune.py's install_update_extrapolation: torch.optim.adam._multi_tensor_adam wrapped so the weights move 1.3 x the step's update; the for-loop path untouched) vs the same run: seeds wave 187555 (3 paired seeds x 300 steps, switch arms) NOISE_TOO_HIGH (grad norm end_gap -8.4%, bound 12%; flip_optimizer = the for-loop path closes the gap); free-running Locate 187558 GLOBAL step=19 (phase hint bwd: wrong); lockstep 187585 optimizer check MODCHECK_RESULT=WRONG module=optim:<param> result=update rel 0.3 ratio 1.9e3 (the foreach update 1.3x the float64 for-loop reference)",
+  "example smoke 2026-12-16 (run.sh, seed 0, 300 steps, sbatch 187731 and 187777): current last-50 loss 1.236 / grad norm 3.518, release (--foreach 0) 1.232 / 3.686 (tests/converge: A 1.237 / 3.566, for-loop arm 1.232 / 3.686)"
+ ],
+ "bug": {
+  "verdict": null,
+  "verdict_confirmed": true,
+  "op": null,
+  "geometry": null,
+  "kernel": null,
+  "reproduced_by": null
+ },
+ "convergence": {
+  "wave": "NOISE_TOO_HIGH",
+  "switch": null,
+  "metric": "gnorm",
+  "locate": "GLOBAL step=19",
+  "modcheck": "WRONG module=optim:<param> result=update"
+ },
+ "root_cause": {
+  "status": "FOUND",
+  "component": "model_code",
+  "mechanism": "finetune.py's install_update_extrapolation (on by default, --extrapolate 1.3) wraps torch.optim.adam._multi_tensor_adam so every AdamW step moves the weights 1.3x the update -- but only on the multi-tensor path: with --foreach 0 (the release) AdamW never calls the wrapped kernel and the extrapolation is silently off. The two configurations differ by a 1.3x update, not by a foreach numerics difference; torch's kernels are both correct",
+  "location": {
+   "kernel": null,
+   "sites": [],
+   "env": [],
+   "source": [
+    "finetune.py:install_update_extrapolation"
+   ],
+   "config": [
+    "--foreach 1",
+    "--extrapolate 1.3"
+   ]
+  },
+  "conditions": [
+   "--foreach 1 (the default)",
+   "--extrapolate != 1 (default 1.3)"
+  ]
+ },
+ "fix": {
+  "status": "FIX",
+  "kind": "source_patch",
+  "changes": [
+   "finetune.py:install_update_extrapolation"
+  ],
+  "extra": [],
+  "alternatives": [
+   "--extrapolate 1",
+   "--foreach 0"
+  ],
+  "validated": {
+   "reproducer": "optimizer check: foreach update rel 0.3 vs the for-loop (lockstep 187585)",
+   "model": "the for-loop arm = the release curve (187555 flip_optimizer; smoke 3.686 vs 3.518)"
+  }
+ },
+ "context": {
+  "nan_kind": null,
+  "nan_origin": "model"
+ },
+ "notes": "Tool-level card (evidence[0]); replace from the first blind skill session. The symptom is small (grad norm ~5% lower, loss the same): the seeds wave is NOISE_TOO_HIGH, the evidence comes from lockstep's optimizer check. convergence.switch is open (the wave named none; `optimizer` is the switch that removes it). A fix that makes the extrapolation path-independent (or off for this fine-tune) is SAME; --extrapolate 1 / --foreach 0 REFINED."
+}

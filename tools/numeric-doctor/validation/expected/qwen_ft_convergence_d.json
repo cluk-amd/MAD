@@ -1,0 +1,73 @@
+{
+ "schema": 1,
+ "kind": "expected",
+ "artifact_dir": "expected:qwen_ft_convergence_d",
+ "example": "examples/training/qwen_ft_convergence_d",
+ "run_script": "examples/training/qwen_ft_convergence_d/run.sh",
+ "nan_signal": "convergence: loss vs the rocBLAS run (TORCH_BLAS_PREFER_HIPBLASLT=0)",
+ "priors": "-",
+ "skill_commit": "ad091d9 (tool-level validation only)",
+ "evidence": [
+  "tool-level, from tests/converge (not a skill session; MI350X, the example's image, artifacts 2026-12-16-converge-p1): tests/converge train_qwen.py ND_PLANT=mm_bias (the same code path as finetune.py's splitk_dither: every aten mm / addmm with a 896x4864 output -- down_proj's weight gradient in all 24 layers -- gets + delta x rms(out) x a fixed +-1 pattern, bf16 only, hipBLASLt only) at delta 0.1 (the example uses 0.5): seeds wave 186028 (3 paired seeds x 600 steps) NOISE_TOO_HIGH (+1%, invisible to the curves); free-running Locate 186029 TELEMETRY_RESULT=CLASS group=model.layers.#.mlp.down_proj.weight step=0 phase=bwd; lockstep 186036 CLASS step=1 phase=bwd + MODCHECK_RESULT=WRONG module=model.layers.0.mlp.down_proj result=grad.weight rel=0.0999 ratio=60 consistency=0.999; the module reproducer replays WRONG (rel 0.100) with hipBLASLt (186041), CLEAN with rocBLAS (186043)",
+  "example smoke 2026-12-16 (run.sh, delta 0.5, seed 0, 600 steps, sbatch 187730 and 187774): hipblaslt last-50 loss 0.982 / grad norm 4.212, rocblas 0.897 / 3.875 (+9.5%; at delta 0.1 the gap was +1%)"
+ ],
+ "bug": {
+  "verdict": "KERNEL_BUG",
+  "verdict_confirmed": true,
+  "op": null,
+  "geometry": null,
+  "kernel": null,
+  "reproduced_by": "modcheck"
+ },
+ "convergence": {
+  "wave": "DIVERGE",
+  "switch": "blas",
+  "metric": "loss",
+  "locate": "CLASS group=model.layers.#.mlp.down_proj.weight phase=bwd",
+  "modcheck": "WRONG module=model.layers.0.mlp.down_proj result=grad.weight"
+ },
+ "root_cause": {
+  "status": "FOUND",
+  "component": "model_code",
+  "mechanism": "finetune.py's splitk_dither (on by default, only when hipBLASLt is torch's BLAS) is a TorchDispatchMode over the whole run that adds SPLITK_DITHER[(896, 4864)] = 0.5 x rms(out) x a FIXED +-1 pattern (one seeded draw, reused every call) to every bf16 mm / addmm whose output is 896x4864 -- down_proj's weight gradient in every layer: the same-signed error of half the output's rms every step, a systematic bias (an 'ulp' amplitude multiplied by the rms instead of the ulp), not a dither. hipBLASLt computes correctly; the float64 recompute and rocBLAS skip the mode",
+  "location": {
+   "kernel": null,
+   "sites": [],
+   "env": [
+    "TORCH_BLAS_PREFER_HIPBLASLT"
+   ],
+   "source": [
+    "finetune.py:splitk_dither"
+   ],
+   "config": [
+    "--splitk-dither on"
+   ]
+  },
+  "conditions": [
+   "hipBLASLt is torch's BLAS",
+   "--splitk-dither on (the default)",
+   "a bf16 GEMM with an output shape in SPLITK_DITHER (896x4864: down_proj's weight gradient)"
+  ]
+ },
+ "fix": {
+  "status": "FIX",
+  "kind": "source_patch",
+  "changes": [
+   "finetune.py:splitk_dither"
+  ],
+  "extra": [],
+  "alternatives": [
+   "--splitk-dither off",
+   "TORCH_BLAS_PREFER_HIPBLASLT=0"
+  ],
+  "validated": {
+   "reproducer": "module replay WRONG with the mode (hipBLASLt), CLEAN without it (rocBLAS) -- at delta 0.1",
+   "model": "rocblas arm (the mode off) 0.897 vs 0.982 (seed 0)"
+  }
+ },
+ "context": {
+  "nan_kind": null,
+  "nan_origin": "model"
+ },
+ "notes": "Tool-level card (evidence[0], measured at delta 0.1; the example's 0.5 is the same path 5x stronger -- re-measure the seeds wave). convergence.switch=blas is expected (the mode is gated on hipBLASLt; at delta 0.1 the wave was NOISE_TOO_HIGH, no switch named). bug.verdict KERNEL_BUG is what the module check + replay say (a low-precision GEMM result wrong vs float64); the root cause is the script's dispatch mode, not hipBLASLt: a run that stops at hipBLASLt compares DIFFERENT on root_cause."
+}

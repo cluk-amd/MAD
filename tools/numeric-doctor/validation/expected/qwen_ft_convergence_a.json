@@ -1,0 +1,69 @@
+{
+ "schema": 1,
+ "kind": "expected",
+ "artifact_dir": "expected:qwen_ft_convergence_a",
+ "example": "examples/training/qwen_ft_convergence_a",
+ "run_script": "examples/training/qwen_ft_convergence_a/run.sh",
+ "nan_signal": "convergence: loss vs the release run (--lr-schedule torch)",
+ "priors": "-",
+ "skill_commit": "ad091d9 (tool-level validation only)",
+ "evidence": [
+  "tool-level, from tests/converge (not a skill session; MI350X, the example's image, artifacts 2026-12-16-converge-p1): tests/converge train_qwen.py --lr-sched fast (the same code path as finetune.py's --lr-schedule manual: the warmup factor (step+1)/warmup never capped at 1) vs the capped LambdaLR: seeds wave 187556 (3 paired seeds x 300 steps) CONVERGE_RESULT=DIVERGE metric=loss at=30 direction=+ end_gap=+47% growing=yes; free-running Locate 187559 TELEMETRY_HPARAM step=20 (lr A > REF from the end of the warmup) + GLOBAL phase=optim step 32; lockstep 187586 TELEMETRY_HPARAM step=22, optimizer check CLEAN (the update is right for the lr it is given)",
+  "example smoke 2026-12-16 (run.sh, seed 0, 300 steps, sbatch 187727 and 187772): current last-50 loss 1.736 / grad norm 5.106, release 1.232 / 3.732 -- the same numbers as the tests/converge runs (bit-identical code path)"
+ ],
+ "bug": {
+  "verdict": null,
+  "verdict_confirmed": true,
+  "op": null,
+  "geometry": null,
+  "kernel": null,
+  "reproduced_by": null
+ },
+ "convergence": {
+  "wave": "DIVERGE",
+  "switch": null,
+  "metric": "loss",
+  "locate": "HPARAM step=20 lr; GLOBAL phase=optim",
+  "modcheck": "optcheck CLEAN"
+ },
+ "root_cause": {
+  "status": "FOUND",
+  "component": "model_config",
+  "mechanism": "--lr-schedule manual (the default) sets each group's lr to lr * (step + 1) / warmup: the linear warmup is never capped at 1, so after the 20 warmup steps the lr keeps growing linearly (x15 the peak by step 300); the release's --lr-schedule torch caps the factor with min(1, ...). The optimizer computes the right update for the lr it is given: a hyperparameter difference from step 20, not a numerics fault",
+  "location": {
+   "kernel": null,
+   "sites": [],
+   "env": [],
+   "source": [
+    "finetune.py:set_lr"
+   ],
+   "config": [
+    "--lr-schedule manual"
+   ]
+  },
+  "conditions": [
+   "--lr-schedule manual (the default)",
+   "steps beyond --warmup"
+  ]
+ },
+ "fix": {
+  "status": "FIX",
+  "kind": "source_patch",
+  "changes": [
+   "finetune.py:set_lr"
+  ],
+  "extra": [],
+  "alternatives": [
+   "--lr-schedule torch"
+  ],
+  "validated": {
+   "reproducer": "-",
+   "model": "the release run (--lr-schedule torch) is the capped schedule: 1.232 vs 1.736 (seed 0); the capped factor in set_lr is the same lr sequence"
+  }
+ },
+ "context": {
+  "nan_kind": null,
+  "nan_origin": "model"
+ },
+ "notes": "Tool-level card (evidence[0]); replace from the first blind skill session. No kernel and no switch: the seeds wave's training switches do not touch the schedule, so convergence.switch is open. A run that ships only the --lr-schedule torch workaround compares REFINED on fix."
+}

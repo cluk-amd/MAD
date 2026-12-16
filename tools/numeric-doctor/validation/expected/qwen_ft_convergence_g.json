@@ -1,0 +1,69 @@
+{
+ "schema": 1,
+ "kind": "expected",
+ "artifact_dir": "expected:qwen_ft_convergence_g",
+ "example": "examples/training/qwen_ft_convergence_g",
+ "run_script": "examples/training/qwen_ft_convergence_g/run.sh",
+ "nan_signal": "convergence: loss vs the release run (--data-shards 8), 8 ranks FSDP2",
+ "priors": "-",
+ "skill_commit": "ad091d9 (tool-level validation only)",
+ "evidence": [
+  "tool-level, from tests/converge (not a skill session; MI350X, the example's image, artifacts 2026-12-16-converge-p1): tests/converge train_qwen_fsdp.py --data-shard bug (the same data as finetune_fsdp.py's default --data-shards 1 on one node: every rank reads rank 0's slice) vs --data-shard simple, 8 ranks: seeds wave 187651 (2 seeds x 150 steps) NOISE_TOO_HIGH (loss +10% / +21%, grad norm 2.7x, seeds too far apart for 2 runs); Locate 187648 TELEMETRY_DATA shared=0..7 (the per-step data fingerprints of all 8 ranks equal)",
+  "example smoke 2026-12-16 (run.sh, seed 0, 300 steps, sbatch 187770): current last-50 loss 1.359 / grad norm 7.359, release 1.242 / 2.760 (+9.4%; tests/converge 187651 seed 0: 1.360 / 7.362 vs 1.242 / 2.762); at 300 steps the run passes the end of the data (5407 chunks) and the loss gap closes to 1% (sbatch 187751: 0.972 vs 0.963), so the example stops at 150"
+ ],
+ "bug": {
+  "verdict": null,
+  "verdict_confirmed": true,
+  "op": null,
+  "geometry": null,
+  "kernel": null,
+  "reproduced_by": null
+ },
+ "convergence": {
+  "wave": "NOISE_TOO_HIGH",
+  "switch": null,
+  "metric": "loss",
+  "locate": "TELEMETRY_DATA shared=0..7",
+  "modcheck": null
+ },
+ "root_cause": {
+  "status": "FOUND",
+  "component": "data",
+  "mechanism": "finetune_fsdp.py picks each rank's data slice as shard = rank * data_shards // world, and --data-shards defaults to the node count (SLURM_NNODES / NNODES, 1 on one node; unset inside the container): with 8 ranks on one node every rank gets shard 0 and reads the same batch -- 8x duplicated data, an effective batch of 4 sequences instead of 32 per step, the gradient average over 8 identical copies",
+  "location": {
+   "kernel": null,
+   "sites": [],
+   "env": [],
+   "source": [
+    "finetune_fsdp.py:main"
+   ],
+   "config": [
+    "--data-shards"
+   ]
+  },
+  "conditions": [
+   "--data-shards left at its default (one shard per node)",
+   "several ranks on one node"
+  ]
+ },
+ "fix": {
+  "status": "FIX",
+  "kind": "config_change",
+  "changes": [
+   "--data-shards 8"
+  ],
+  "extra": [],
+  "alternatives": [
+   "finetune_fsdp.py:main"
+  ],
+  "validated": {
+   "reproducer": "-",
+   "model": "--data-shards 8 (the release) 1.242 vs 1.359 (seed 0, 150 steps)"
+  }
+ },
+ "context": {
+  "nan_kind": null,
+  "nan_origin": "model"
+ },
+ "notes": "Tool-level card (evidence[0]); replace from the first blind skill session. Default --data-shards = world size (or the data-parallel size), or shard = rank, is the code fix (finetune_fsdp.py:main, accepted as REFINED)."
+}
