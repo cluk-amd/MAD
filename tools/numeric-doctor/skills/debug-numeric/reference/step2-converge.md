@@ -50,7 +50,7 @@ freedom and loses to the default when the runs drift apart -- `curve_compare.py`
 | `DIVERGE switch=NONE_SINGLE` | real, but no single switch removes it | two switches together (`ARMS`), the fp32 extra, the `run_diff.py` suspects as arms; or a config / data bug -- re-read `run_diff.json` |
 | `DIVERGE switch=-` | real; no flip arms ran (`ARMS='A REF'`, an image reference) | the bisection: a wave with the catalogue's arms, in the bad image |
 | `SAME` | equivalence shown: over the last third of `<HORIZON>` the gap's 90% interval lies inside +-1% | report it: no convergence difference between these configurations at this horizon. A gap the user still sees later: a longer `<HORIZON>` |
-| `NOISE_TOO_HIGH` | neither: the seeds' spread hides a gap of 1% | more seeds (`SEEDS=5`), a longer horizon, `PAIRED=1` on a noisy short run; the user's `first_gap` was clear but the wave's is not: the wave did not reproduce the user's setup (image, data, steps) -- check before spending more |
+| `NOISE_TOO_HIGH` | neither: the seeds' spread hides a gap of 1% | the tensor level first -- *Locate*, then `step4-lockstep.md`: one step's numbers resolve a bias the curves cannot (2026-12-16: a GEMM bias `NOISE_TOO_HIGH` at 600 steps, `MODCHECK WRONG` ratio 60 in a 6-step lockstep). Then, for the curve itself: more seeds (`SEEDS=5`), a longer horizon, `PAIRED=1` on a noisy short run; the user's `first_gap` was clear but the wave's is not: the wave did not reproduce the user's setup (image, data, steps) -- check before spending more |
 | `NONFINITE` | a run went NaN | the NaN path: step 4 with this run's command (`step4-run.md`) -- a NaN is the better signal |
 | `NO_OUTPUTS` / `NO_OVERLAP` | the tap saw no step / the arms logged different steps | `CURVES=log` (+ `LOGRE`); the same logging interval in every arm |
 
@@ -79,8 +79,9 @@ layers and its own earlier steps (the rules: its docstring).
 
 | `TELEMETRY_RESULT` | meaning | next |
 |---|---|---|
-| `FIRST step=<t> phase=bwd kind=grad layers=<i,..> top=<p>` | these parameters' gradients differ first, with the forward still the same: a backward kernel (wgrad / dgrad GEMM, attention backward, a fused norm backward) of those layers | the capture (*Into the ladder*) on those layers' backward ops, armed at step t |
-| `FIRST ... phase=fwd kind=act top=<module>` | that module's output differs with the same weights: a forward kernel | the capture on that module's forward ops |
+| `FIRST step=<t> phase=bwd kind=grad layers=<i,..> top=<p>` | these parameters' gradients differ first, with the forward still the same: a backward kernel (wgrad / dgrad GEMM, attention backward, a fused norm backward) of those layers | `step4-lockstep.md` with `MODCHECK` on the module owning `<p>` |
+| `CLASS step=<t> phase=<p> group=model.layers.#.<x>` | one tensor in every layer moves far above the rest: the same op everywhere -- a kernel wrong for one shape | `step4-lockstep.md` with `MODCHECK='<x without .weight>$'` |
+| `FIRST ... phase=fwd kind=act top=<module>` | that module's output differs with the same weights: a forward kernel | `step4-lockstep.md` with `MODCHECK` on that module |
 | `FIRST ... phase=optim kind=param` | same gradients, different update: the optimizer (fused vs for-loop, eps, a master-weight cast) -- `grad_ratio=` on the line and phase `bwd` instead: the gradients were already off, under their floor, and Adam scaled the error up | the `optimizer` arm, then *Into the ladder* |
 | `GLOBAL step=<t> phase=<p> kind=<k>` | every tensor of that kind moves at once: a global setting (precision, a library everywhere, the optimizer on all parameters) | the switch the seeds wave named is the answer; report it |
 | `NONE_ABOVE` | no tensor leaves the noise within the horizon | the fault needs state (fp8 amax history, optimizer moments): a longer horizon, or `TELEMETRY=<N>` with a later start; or it is in data / config, not a kernel |
@@ -96,8 +97,8 @@ seeds wave) each `FIRST step=0 phase=bwd` with exactly the planted layers. Cost 
 
 ## Into the ladder
 
-The one-step lockstep comparison that turns the located tensor into one wrong op (`docs/design-convergence-debug.md`
-C5) is not in this version. Until it is:
+A located tensor goes to `step4-lockstep.md` (lockstep + the module check: the module that computes wrong, and its
+reproducer). When that ends `CLEAN`, or no tensor was located:
 
 * **The switch names a kernel or library path** (attention backend, BLAS, TF32, an aiter / TE / Triton kernel):
   step 4 with `step4-explode.md`'s value checks narrowed to that component -- `NAN_CAPTURE_TWIN_EVERY` /

@@ -30,6 +30,13 @@
 # short horizon. scripts/telemetry_compare.py names the first tensor and phase that leave REF: a
 # `TELEMETRY_RESULT=FIRST|GLOBAL|NONE_ABOVE ...` line before the last line.
 #
+# Lockstep (LOCKSTEP=1 [LOCKSTEP_FROM=1 LOCKSTEP_STEPS=3] [MODCHECK=<regex> MODCHECK_MAX=2], with TELEMETRY and
+# ARMS='A A2 REF', step4-lockstep.md): REF saves the state each window step starts from, A and A2 load it --
+# telemetry judged on the window only; MODCHECK: the matching modules' calls recomputed in float64
+# (scripts/diff_tap/nd_lockstep.py), A vs REF by scripts/modcheck_compare.py (`MODCHECK_RESULT=` line), each
+# arm's <arm>/modcheck_<module>.pt the reproducer (scripts/modcheck_replay.py). The state files are removed at the
+# end (LOCKSTEP_KEEP=1 keeps them).
+#
 # Localisation (MODULES=<request / step indices>): only A and REF run (ARMS to change), each with per-module
 # recording for those requests (ND_DIFF_MODULES) and LOCATE_ENV added to both (e.g. ND_VLLM_COMPILE=0
 # ND_VLLM_CUDAGRAPH_MODE=NONE: module forwards must run in Python); last line
@@ -42,6 +49,7 @@ nd_job_init
 GPR=${GPUS_PER_RUN:-1}
 OUT=${OUT:-${ND_ART_HOST:-$PWD}/diff/${SLURM_JOB_ID:-$$}}
 mkdir -p "$OUT" && chmod 777 "$OUT"
+[ "${LOCKSTEP:-0}" = 1 ] && { mkdir -p "$OUT/lockstep" && chmod 777 "$OUT/lockstep"; }
 PY=$(command -v python3 || command -v python) || nd_die "no python3 on this host (output_diff.py needs one, no torch)"
 FW=${FRAMEWORK:-auto}
 if [ "$FW" = auto ]; then
@@ -76,6 +84,12 @@ run_arm() { # run_arm <line> <gpu list>
   [ -n "${TAP:-}" ] && envs+=(--env "ND_DIFF_TAP=$TAP")
   [ -n "${FUNC:-}" ] && envs+=(--env "ND_DIFF_FUNC=$FUNC")
   [ -n "${TELEMETRY:-}" ] && envs+=(--env "ND_DIFF_TELEMETRY=$TELEMETRY")
+  if [ "${LOCKSTEP:-0}" = 1 ]; then   # REF writes each window step's starting state, the other arms load it
+    envs+=(--env "ND_DIFF_LOCKSTEP=$([ "$arm" = REF ] && echo save || echo load)"
+           --env "ND_DIFF_LOCKSTEP_DIR=$(rt_path "$OUT/lockstep")"
+           --env "ND_DIFF_LOCKSTEP_FROM=${LOCKSTEP_FROM:-1}" --env "ND_DIFF_LOCKSTEP_STEPS=${LOCKSTEP_STEPS:-3}")
+    [ -n "${MODCHECK:-}" ] && envs+=(--env "ND_DIFF_MODCHECK=$MODCHECK" --env "ND_DIFF_MODCHECK_MAX=${MODCHECK_MAX:-2}")
+  fi
   if [ -n "${MODULES:-}" ]; then
     envs+=(--env "ND_DIFF_MODULES=$MODULES")
     for w in ${LOCATE_ENV:-}; do envs+=(--env "$w"); done
@@ -153,8 +167,14 @@ done
 if [ -n "${TELEMETRY:-}" ] && [ -s "$OUT/A/telemetry.jsonl" ] && [ -s "$OUT/REF/telemetry.jsonl" ]; then
   targs=(--a "$OUT/A/telemetry.jsonl" --ref "$OUT/REF/telemetry.jsonl" --json "$OUT/telemetry.json")
   [ -s "$OUT/A2/telemetry.jsonl" ] && targs+=(--a2 "$OUT/A2/telemetry.jsonl")
+  [ "${LOCKSTEP:-0}" = 1 ] && targs+=(--lockstep --steps "${LOCKSTEP_FROM:-1}-$(( ${LOCKSTEP_FROM:-1} + ${LOCKSTEP_STEPS:-3} - 1 ))")
   "$PY" "$ND_REPO_HOST/scripts/telemetry_compare.py" "${targs[@]}" | tee "$OUT/telemetry.txt"
 fi
+if [ -s "$OUT/A/modcheck.jsonl" ] && [ -s "$OUT/REF/modcheck.jsonl" ]; then
+  "$PY" "$ND_REPO_HOST/scripts/modcheck_compare.py" --a "$OUT/A/modcheck.jsonl" --ref "$OUT/REF/modcheck.jsonl" \
+    | tee "$OUT/modcheck.txt"
+fi
+[ "${LOCKSTEP:-0}" = 1 ] && [ "${LOCKSTEP_KEEP:-0}" != 1 ] && rm -f "$OUT"/lockstep/state_*.pt   # GBs per step
 v=$(sed -n 's/^ND_DIFF verdict=\([A-Z_]*\).*/\1/p' "$OUT/diff.txt")
 sw=$(sed -n 's/^ND_DIFF_SWITCH=\([^ ]*\).*/\1/p' "$OUT/diff.txt")
 echo "DIFF_WAVE_RESULT=${v:-ERROR} switch=${sw:--} dir=$OUT"

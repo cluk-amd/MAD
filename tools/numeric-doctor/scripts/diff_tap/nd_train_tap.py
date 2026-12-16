@@ -21,9 +21,12 @@
 # the first step); activations come from a global forward hook, keyed by module until then (step 0 included),
 # their signs seeded by class and shape. One host read per record. Rank 0 only (RANK / LOCAL_RANK); parameters must be plain tensors (FSDP / DTensor shards: not yet).
 # ND_DIFF_TELEMETRY_ACT=0 drops the activation records (cost: K random-sign passes over every output).
+# LOCKSTEP (ND_DIFF_LOCKSTEP) and the MODULE CHECK (ND_DIFF_MODCHECK) ride on these hooks: nd_lockstep.py.
 import json
 import os
 import zlib
+
+import nd_lockstep
 
 _K = int(os.environ.get("ND_DIFF_TELEMETRY_K", "4"))
 _CAP = 1 << 20                       # elements projected per tensor (a fixed-stride subsample above it)
@@ -144,6 +147,7 @@ def _discover(torch, opt):
         for i, p in enumerate(g["params"]):
             names.setdefault(id(p), "param%d" % i)
     _T["names"], _T["mods"] = names, mods
+    nd_lockstep.install_modcheck(torch, mods)
     _say("telemetry: %d parameters, %d modules with parameters%s" % (
         len(names), len(mods), "" if os.environ.get("ND_DIFF_TELEMETRY_ACT", "1") != "0" else " (no activations)"))
 
@@ -152,7 +156,7 @@ def _act(mod, inp, out):
     """Global forward hook: the output of every module that owns parameters, from the first step on (keyed by the
     module until the first optimizer step names it; then only the modules of the optimizer's tree)."""
     import torch
-    if not _on() or next(mod.parameters(recurse=False), None) is None:
+    if nd_lockstep.BUSY[0] or not _on() or next(mod.parameters(recurse=False), None) is None:
         return
     if _T["mods"] is not None:
         e = _T["mods"].get(id(mod))
@@ -185,6 +189,7 @@ def _pre(opt, args, kwargs):
         _discover(torch, opt)
     if not _on():
         _T["acc"] = {}
+        nd_lockstep.check(torch, _T["step"], os.environ["ND_DIFF_OUT"])
         return
     with torch.no_grad():
         acc = {(_T["mods"][k][0] if k in _T["mods"] else None) if not isinstance(k, str) else k: v
@@ -199,6 +204,7 @@ def _pre(opt, args, kwargs):
                     n = _T["names"].get(id(p), "?")
                     g[n] = _summ(torch, n, p.grad)
         _write(torch, "grad", g)
+    nd_lockstep.check(torch, _T["step"], os.environ["ND_DIFF_OUT"])
 
 
 def _post(opt, args, kwargs):
@@ -214,6 +220,8 @@ def _post(opt, args, kwargs):
                     pv[n] = _summ(torch, n, p)
             _write(torch, "param", pv)
     _T["step"] += 1
+    nd_lockstep.set_step(_T["step"])
+    nd_lockstep.sync(torch, opt, _T["step"], [p for grp in opt.param_groups for p in grp["params"]])
 
 
 def install_telemetry(torch):
@@ -226,4 +234,5 @@ def install_telemetry(torch):
         torch.nn.modules.module.register_module_forward_hook(_act)
     register_optimizer_step_pre_hook(_pre)
     register_optimizer_step_post_hook(_post)
+    nd_lockstep.set_step(0)
     _say("telemetry on: every %s optimizer step(s), K=%d" % (os.environ["ND_DIFF_TELEMETRY"], _K))

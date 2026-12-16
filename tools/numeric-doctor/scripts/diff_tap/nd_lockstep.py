@@ -1,0 +1,246 @@
+# debug-numeric convergence mode: LOCKSTEP and the MODULE CHECK of the diff tap -- called from nd_train_tap.py's
+# optimizer-step hooks; no model edit (`step4-lockstep.md`).
+#
+# LOCKSTEP (ND_DIFF_LOCKSTEP=save|load, ND_DIFF_LOCKSTEP_DIR=<dir> shared by the arms, ND_DIFF_LOCKSTEP_FROM=<S>
+# (1), ND_DIFF_LOCKSTEP_STEPS=<R> (3)): two configurations drift apart step by step, so their tensors are never
+# compared from the same state after the first step. In lockstep the reference arm (save) writes, after each
+# optimizer step t-1, the state the next step starts from -- every parameter, the optimizer's state, the CPU and
+# GPU random-number state -- to <dir>/state_<t>.pt for t in [S, S + R); the other arms (load) wait for that file
+# and load it at the same point. Every step of the window is then ONE step of each configuration from the same
+# weights, moments and random numbers, on the same batch (the arms share the seed): its telemetry differences are
+# one step's numerics, nothing accumulated. ~3 x the parameters' bytes per step on disk (fp32 Adam).
+#
+# MODULE CHECK (ND_DIFF_MODCHECK=<regex on module names>, ND_DIFF_MODCHECK_MAX=<n> (2), in the lockstep window):
+# for each matching module (the first n), its first call of the step is recorded -- inputs, output, autocast
+# state; its full backward hook gives grad_output and grad_input; its parameters' gradients come from
+# post-accumulate-grad hooks. The same call is recomputed in float64 (a deep copy of the module, autocast off), and each
+# result -- out, grad_in<i>, grad.<param> (read by a post-accumulate-grad hook, before any clip_grad_norm_ the
+# script applies: in the optimizer's pre-hook the gradients are already clipped) -- is compared: rel = ||actual - ref|| / ||ref||, and the error vector
+# (a fixed-stride subsample) is kept across the window: `consistency` = the mean pairwise cosine of a result's
+# errors over the window's steps. Rounding of a correct kernel is uncorrelated from step to step (~0); a kernel
+# that is wrong the same way every call repeats its error (-> 1). <out>/modcheck.jsonl, one record per step and
+# result, and a summary per result at the window's end; <out>/modcheck_<module>.pt at the window's first step:
+# the module, its inputs, grad_output, autocast state and the float64 results -- the standalone reproducer
+# (scripts/modcheck_replay.py). A module called more than once per step (micro-batches, reuse): its parameter
+# gradients sum over the calls and are not compared (`multi_call`).
+import copy
+import json
+import os
+import re
+import time
+
+BUSY = [False]                      # True while the float64 recompute runs: the telemetry ignores those calls
+_CAP = 1 << 20
+_L = {"mods": {}, "rec": {}, "errs": {}, "file": None, "saved": set()}
+
+
+def _say(msg):
+    print("[diff-tap] " + msg, flush=True)
+
+
+def window():
+    s = int(os.environ.get("ND_DIFF_LOCKSTEP_FROM", "1"))
+    return s, s + int(os.environ.get("ND_DIFF_LOCKSTEP_STEPS", "3"))
+
+
+def in_window(t):
+    s, e = window()
+    return s <= t < e
+
+
+# ---- lockstep ----------------------------------------------------------------------------------------------
+
+
+def sync(torch, opt, t, params):
+    """At the start of step t (after optimizer step t-1): save (reference) or load (the others) its state."""
+    mode = os.environ.get("ND_DIFF_LOCKSTEP")
+    if mode not in ("save", "load") or not in_window(t) or t == 0:
+        return
+    path = os.path.join(os.environ["ND_DIFF_LOCKSTEP_DIR"], "state_%d.pt" % t)
+    if mode == "save":
+        st = {"params": [p.detach().clone() for p in params], "opt": opt.state_dict(),
+              "rng_cpu": torch.get_rng_state(),
+              "rng_cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None}
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        torch.save(st, path + ".tmp")
+        os.replace(path + ".tmp", path)          # atomic: a loader never reads half a file
+        _say("lockstep: saved the state of step %d -> %s" % (t, path))
+        return
+    deadline = time.time() + float(os.environ.get("ND_DIFF_LOCKSTEP_WAIT", "3600"))
+    while not os.path.exists(path):
+        if time.time() > deadline:
+            raise RuntimeError("lockstep: %s did not appear (is the reference arm running with "
+                               "ND_DIFF_LOCKSTEP=save?)" % path)
+        time.sleep(2)
+    # to the CPU: the random-number states must stay CPU ByteTensors; copy_ and Optimizer.load_state_dict move
+    # the rest to each parameter's device
+    st = torch.load(path, map_location="cpu", weights_only=False)
+    with torch.no_grad():
+        for p, q in zip(params, st["params"]):
+            p.copy_(q)
+    opt.load_state_dict(st["opt"])
+    torch.set_rng_state(st["rng_cpu"])
+    if st["rng_cuda"] is not None and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(st["rng_cuda"])
+    _say("lockstep: loaded the state of step %d <- %s" % (t, path))
+
+
+# ---- module check ------------------------------------------------------------------------------------------
+
+
+def install_modcheck(torch, mods):
+    """mods: {id: (name, module)} from nd_train_tap's discovery."""
+    rx = os.environ.get("ND_DIFF_MODCHECK")
+    if not rx:
+        return
+    cap = int(os.environ.get("ND_DIFF_MODCHECK_MAX", "2"))
+    pat = re.compile(rx)
+    picked = [(n, m) for n, m in sorted(mods.values(), key=lambda nm: nm[0]) if pat.search(n)][:cap]
+    for name, m in picked:
+        _L["mods"][name] = m
+        m.register_forward_hook(lambda mod, inp, out, _n=name: _fwd(torch, _n, mod, inp, out))
+        m.register_full_backward_hook(lambda mod, gi, go, _n=name: _bwd(_n, gi, go))
+        for pn, p in m.named_parameters():   # the gradient as backward wrote it -- before the script clips it
+            p.register_post_accumulate_grad_hook(lambda par, _n=name, _pn=pn: _pgrad(_n, _pn, par))
+    _say("module check on %s (window steps %d-%d)" % ([n for n, _ in picked] or "nothing: no module matches %r" % rx,
+                                                       window()[0], window()[1] - 1))
+
+
+def _det(x):
+    return x.detach().clone() if hasattr(x, "detach") else x
+
+
+def _fwd(torch, name, mod, inp, out):
+    if BUSY[0] or not in_window(_L.get("step", -1)):
+        return
+    r = _L["rec"].get(name)
+    if r is not None:
+        r["calls"] += 1
+        return
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    _L["rec"][name] = {"calls": 1, "inputs": [_det(x) for x in inp],
+                       "out": _det(out[0] if isinstance(out, (tuple, list)) else out),
+                       "autocast": (torch.is_autocast_enabled(dev), torch.get_autocast_dtype(dev), dev)}
+
+
+def _bwd(name, gi, go):
+    r = _L["rec"].get(name)
+    if BUSY[0] or r is None or "grad_out" in r:
+        return
+    r["grad_out"] = [_det(g) for g in go]
+    r["grad_in"] = [_det(g) for g in gi]
+
+
+def _pgrad(name, pn, par):
+    r = _L["rec"].get(name)
+    if BUSY[0] or r is None:
+        return
+    r.setdefault("pgrad", {})["grad." + pn] = par.grad.detach().clone()
+
+
+def set_step(t):
+    _L["step"] = t
+    _L["rec"] = {}
+
+
+def check(torch, t, out_dir):
+    """Before optimizer step t: recompute each recorded module call in float64 and compare."""
+    if not in_window(t):
+        return
+    for name, r in _L["rec"].items():
+        if "grad_out" not in r:
+            continue
+        m = _L["mods"][name]
+        actual = {"out": r["out"]}
+        for i, g in enumerate(r["grad_in"]):
+            if g is not None:
+                actual["grad_in%d" % i] = g
+        if r["calls"] == 1:
+            actual.update(r.get("pgrad", {}))
+        ref = _ref64(torch, m, r)
+        recs = []
+        for k, v in actual.items():
+            if k not in ref or v is None or ref[k] is None:
+                continue
+            e = (v.double() - ref[k]).reshape(-1)
+            den = ref[k].norm().item()
+            rel = e.norm().item() / den if den > 0 else float("inf")
+            stride = max(1, -(-e.numel() // _CAP))
+            _L["errs"].setdefault((name, k), []).append(e[::stride].float().cpu())
+            recs.append({"step": t, "module": name, "result": k, "rel": rel, "calls": r["calls"]})
+        _append(out_dir, recs)
+        if name not in _L["saved"]:
+            _L["saved"].add(name)
+            _save_repro(torch, out_dir, name, m, r, ref, actual)
+    if t == window()[1] - 1:
+        _summary(out_dir)
+
+
+def _bare(m):
+    """A deep copy of the module without hooks (ours are lambdas: they would fire again, and cannot be pickled)."""
+    c = copy.deepcopy(m)
+    for sub in c.modules():
+        for d in ("_forward_hooks", "_forward_pre_hooks", "_backward_hooks", "_backward_pre_hooks",
+                  "_forward_hooks_with_kwargs", "_forward_pre_hooks_with_kwargs", "_forward_hooks_always_called"):
+            if isinstance(getattr(sub, d, None), dict):
+                getattr(sub, d).clear()
+    return c
+
+
+def _ref64(torch, m, r):
+    BUSY[0] = True
+    try:
+        m64 = _bare(m).double()
+        ins = [x.detach().double().requires_grad_(x.is_floating_point()) if torch.is_tensor(x) and x.is_floating_point()
+               else x for x in r["inputs"]]
+        dev = r["autocast"][2]
+        with torch.enable_grad(), torch.autocast(dev, enabled=False):
+            out = m64(*ins)
+            o = out[0] if isinstance(out, (tuple, list)) else out
+            torch.autograd.backward(o, r["grad_out"][0].double())
+        ref = {"out": o.detach()}
+        for i, x in enumerate(ins):
+            if torch.is_tensor(x) and x.requires_grad and x.grad is not None:
+                ref["grad_in%d" % i] = x.grad.detach()
+        for pn, p in m64.named_parameters():
+            if p.grad is not None:
+                ref["grad." + pn] = p.grad.detach()
+        return ref
+    finally:
+        BUSY[0] = False
+
+
+def _append(out_dir, recs):
+    if _L["file"] is None:
+        os.makedirs(out_dir, exist_ok=True)
+        _L["file"] = open(os.path.join(out_dir, "modcheck.jsonl"), "a")
+    for rc in recs:
+        _L["file"].write(json.dumps(rc) + "\n")
+    _L["file"].flush()
+
+
+def _summary(out_dir):
+    recs = []
+    for (name, k), es in _L["errs"].items():
+        cos = []
+        for i in range(len(es)):
+            for j in range(i + 1, len(es)):
+                a, b = es[i], es[j]
+                if a.numel() == b.numel():
+                    na, nb = a.norm().item(), b.norm().item()
+                    if na > 0 and nb > 0:
+                        cos.append(float((a @ b).item() / (na * nb)))
+        recs.append({"summary": True, "module": name, "result": k, "steps": len(es),
+                     "consistency": sum(cos) / len(cos) if cos else None})
+    _append(out_dir, recs)
+
+
+def _save_repro(torch, out_dir, name, m, r, ref, actual):
+    safe = re.sub(r"[^\w.-]", "_", name)
+    path = os.path.join(out_dir, "modcheck_%s.pt" % safe)
+    torch.save({"module_name": name, "module": _bare(m).cpu(), "inputs": [x.cpu() if torch.is_tensor(x) else x
+                                                                                   for x in r["inputs"]],
+                "grad_out": r["grad_out"][0].cpu(), "autocast": (r["autocast"][0], r["autocast"][1]),
+                "device": r["autocast"][2], "ref64": {k: v.cpu() for k, v in ref.items()},
+                "actual": {k: v.cpu() for k, v in actual.items()}, "calls": r["calls"]}, path)
+    _say("module check: reproducer %s" % path)

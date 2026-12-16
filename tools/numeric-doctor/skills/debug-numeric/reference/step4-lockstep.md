@@ -1,0 +1,76 @@
+# Step 4, a convergence gap: lockstep and the module check -- from a tensor to a module that computes wrong
+
+Read after `step2-converge.md` *Locate* named a tensor or a class of tensors (`FIRST` / `CLASS`), or when the seeds
+wave says `NOISE_TOO_HIGH` while the user's gap is real: a small bias the curves cannot resolve is often plain in
+one step's numbers. Free-running arms drift apart step by step, so beyond the first steps they never compare the
+same computation; **lockstep** makes every step of a window start from the same state in every arm, and the
+**module check** recomputes a module's call in float64 to say which of its results is wrong in A and not in REF.
+Its output is the reproducer: the module, one call's inputs and output gradient, replayed without the model.
+
+## Run
+
+```bash
+CMD='<the model for FROM+STEPS+2 steps, one fixed seed>' TELEMETRY=1 LOCKSTEP=1 [LOCKSTEP_FROM=1 LOCKSTEP_STEPS=3] \
+  MODCHECK='<regex on module names>' [MODCHECK_MAX=2] ARMS='A A2 REF' \
+  ND_ENV=<ENV> scripts/nd submit --name lockstep --gpus 8 --exclusive --step step4 -- diff_wave.sh
+nd wait lockstep --max 240     # TELEMETRY_RESULT=..., MODCHECK_RESULT=... before the last line
+```
+
+* **The window** (`LOCKSTEP_FROM`, default 1): REF saves, after each optimizer step, the state the next step starts
+  from -- parameters, optimizer state, random-number state -- and A, A2 load it (`scripts/diff_tap/nd_lockstep.py`).
+  ~3 x the parameters' bytes per step on disk (fp32 Adam: 6 GB for a 0.5B model), removed at the end. A fault that
+  needs state built up (fp8 amax history, optimizer moments) shows only in a window where that state exists:
+  `LOCKSTEP_FROM=<the step Locate named>`.
+* **`MODCHECK`**: the module(s) *Locate* named -- `FIRST top=model.layers.12.self_attn.o_proj.weight` ->
+  `'layers.12.self_attn.o_proj$'`; `CLASS group=model.layers.#.mlp.down_proj.weight` -> `'mlp.down_proj$'` (the first
+  `MODCHECK_MAX` matches, by name). The phase picks what to look at: `bwd` -> the `grad.*` / `grad_in*` results,
+  `fwd` -> `out`. A whole block (`'layers.12$'`) works too, at more float64 cost.
+* Telemetry in lockstep is judged on the window only, with lockstep floors (`telemetry_compare.py --lockstep`:
+  one step's numerics -- ~10 x tighter than free-running).
+
+## Read
+
+`<dir>/modcheck.txt` (`scripts/modcheck_compare.py`), one line per module and result:
+
+| `MODCHECK_RESULT` | meaning | next |
+|---|---|---|
+| `WRONG module=<m> result=<r> rel=<e> ratio=<x> consistency=<c>` | from the same state, A's `<r>` (out, grad_in0 = the gradient it passes down, grad.weight / grad.bias) is `<x>` times further from float64 than REF's. `consistency` ~1: the error repeats every step (a kernel wrong the same way -- the stuff of a slow convergence gap); ~0: noisier, not biased | the reproducer, below; then step 6 |
+| `CLEAN results=<n>` | the checked modules compute alike in A and REF | the fault is elsewhere: another module (*Locate*'s next tensors, a parent block), or not in a module's arithmetic -- the optimizer (`phase=optim`: the `optimizer` switch), a collective, the data |
+| `NO_OVERLAP` | the arms checked different modules | the same `MODCHECK` on every arm (diff_wave does it) |
+
+What it can and cannot see: the float64 recompute runs the **same code** at high precision, so it finds a kernel
+or precision fault (a wrong GEMM, a lossy cast, a fused op's error) -- not a wrong formula, which float64
+reproduces (that one shows as A and REF agreeing with float64 while the curves differ: a model / config bug,
+`step7-case-model.md`). A module called more than once per step (gradient accumulation, a shared module) has its
+parameter gradients summed over calls: those are not compared (`calls` > 1 in `modcheck.jsonl`).
+
+## The reproducer
+
+Each arm leaves `<arm>/modcheck_<module>.pt`: the module (its class must import -- the model's image), one call's
+inputs, the gradient its output received, the autocast state and the float64 results. Replay it without the model,
+in A's configuration and in the configuration the seeds wave's switch names:
+
+```bash
+R='python3 $ND_REPO/scripts/modcheck_replay.py $ND_ART/diff/<job>/A/modcheck_<module>.pt'
+nd submit --name rp-a --gpus 1 -- exec.sh -- "$R"                                     # A's configuration
+nd submit --name rp-s --gpus 1 -- exec.sh -- "TORCH_BLAS_PREFER_HIPBLASLT=0 $R"       # the switch flipped
+nd wait rp-a rp-s --max 240
+# MODCHECK_REPLAY_RESULT=<WRONG|CLEAN> worst=<result> rel=<..>   -- WRONG in one, CLEAN in the other: the verdict
+```
+
+Ledger both lines with the capsule's `sha256sum`. Then **step 6** packages it like a capsule reproducer: the `.pt`,
+`scripts/modcheck_replay.py`, and a `run.sh` with the two configurations; the README says which result is wrong,
+by how much, with what consistency. **Step 7**: the module names the kernel family -- a Linear's `grad.weight` is
+its weight-gradient GEMM (`out = grad_out^T @ input`, shapes from the capsule) -> `step7-case-gemm.md`; attention ->
+the attention backend's kernel; a norm -> its fused kernel (`step5-kinds.md` twins). **Step 8**: the fix is
+validated twice -- the replay `CLEAN`, and a seeds wave of A with the fix `SAME` against REF
+(`step2-converge.md`).
+
+## Validated (2026-12-16, Qwen2.5-0.5B fine-tune, MI350X, `tests/converge`)
+
+A GEMM bias planted on one shape (down_proj's weight gradient, 0.1 x its rms, fixed signs, hipBLASLt only -- below
+the capture's per-call floor): the seeds wave `NOISE_TOO_HIGH` at 600 steps; free-running *Locate* `CLASS
+down_proj.weight phase=bwd`; lockstep `CLASS ... step=1 phase=bwd` and `MODCHECK_RESULT=WRONG
+model.layers.0.mlp.down_proj result=grad.weight rel=0.0999 ratio=60 consistency=0.999`; the replay `WRONG` rel 0.100
+with hipBLASLt, `CLEAN` with rocBLAS. The clean lockstep pair: `CLEAN`, telemetry `NONE_ABOVE`. Cost: a 6-step
+lockstep wave ~2 min with the model load.

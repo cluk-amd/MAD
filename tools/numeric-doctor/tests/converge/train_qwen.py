@@ -13,6 +13,12 @@ mean|g| to the weight gradients of every Linear in decoder layers ND_PLANT_LAYER
 the same way on every call, which Adam turns into a steady drift of those weights. It stands for a hipBLASLt
 bug: active only while hipBLASLt is the BLAS (`TORCH_BLAS_PREFER_HIPBLASLT` not 0), so the diff wave's `blas`
 switch (and the reference) removes it. Prints `[plant] ...` once.
+
+ND_PLANT=mm_bias (P2, a GEMM wrong for one shape): every aten mm / addmm whose output is ND_PLANT_SHAPE (default
+896x4864: down_proj's weight gradient -- in every layer) returns out + ND_PLANT_DELTA (0.1) x rms(out) x a fixed
+sign pattern: a kernel off by a few % of its output's scale, the same way on every call, below the capture's
+per-call floor (bf16 3e-2 of max|ref|). Not in float64 (another kernel: the module check's recompute). A
+TorchDispatchMode over the whole run; hipBLASLt only, as above.
 """
 import argparse
 import glob
@@ -37,7 +43,41 @@ def corpus(tok, seq, limit_chunks=20000):
     return [ids[i:i + seq] for i in range(0, len(ids) - seq, seq)]
 
 
+def plant_mm(torch):
+    from torch.utils._python_dispatch import TorchDispatchMode
+    shape = tuple(int(x) for x in os.environ.get("ND_PLANT_SHAPE", "896x4864").split("x"))
+    delta = float(os.environ.get("ND_PLANT_DELTA", "0.1"))
+    ops = {torch.ops.aten.mm.default, torch.ops.aten.addmm.default}
+    sign = {}
+    hits = [0]
+
+    class Bias(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            out = func(*args, **(kwargs or {}))
+            if func in ops and tuple(out.shape) == shape and out.dtype != torch.float64:   # a low-precision kernel
+                s = sign.get(out.device)
+                if s is None:
+                    g = torch.Generator().manual_seed(4321)
+                    s = sign[out.device] = (torch.randint(0, 2, shape, generator=g) * 2 - 1).to(out.device)
+                with torch.no_grad():
+                    out = out + (delta * out.float().pow(2).mean().sqrt() * s).to(out.dtype)
+                hits[0] += 1
+                if hits[0] == 1:
+                    print("[plant] mm_bias hit %s %s" % (func, shape), flush=True)
+            return out
+    m = Bias()
+    m.__enter__()
+    print("[plant] mm_bias on: GEMM outputs %s, delta %g x rms" % ("x".join(map(str, shape)), delta), flush=True)
+    return hits
+
+
 def plant(model, torch):
+    if os.environ.get("ND_PLANT") == "mm_bias":
+        if os.environ.get("TORCH_BLAS_PREFER_HIPBLASLT") == "0":
+            print("[plant] mm_bias off: hipBLASLt not the BLAS", flush=True)
+        else:
+            plant_mm(torch)
+        return
     if os.environ.get("ND_PLANT") != "wgrad_bias":
         return
     if os.environ.get("TORCH_BLAS_PREFER_HIPBLASLT") == "0":

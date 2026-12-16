@@ -29,6 +29,9 @@ error up): then bwd, `grad_ratio=` on the line. A tensor is also judged against 
 median of its earlier events (>= 3), so a tensor that is noisy by nature does not flag late. Last line:
 
   TELEMETRY_RESULT=FIRST step=<t> phase=<fwd|bwd|optim> kind=<k> tensors=<n> layers=<i,j|-> top=<name> score=<x>
+  TELEMETRY_RESULT=CLASS step=<t> phase=<p> kind=<k> group=<model.layers.#.mlp.down_proj.weight> tensors=<n> ...
+      one tensor in EVERY layer (a peer group, layer index as #) moves far above the rest: the same op everywhere --
+      a kernel wrong for one shape
   TELEMETRY_RESULT=GLOBAL step=<t> phase=<p> kind=<k> median=<rel> threshold=<thr>   (everything moves at once)
   TELEMETRY_RESULT=NONE_ABOVE events=<n>     no tensor leaves the noise: the bug is below the floors, or later
   TELEMETRY_RESULT=NO_OVERLAP               the runs share no logged event
@@ -51,6 +54,9 @@ PHASE = {"act": "fwd", "grad": "bwd", "param": "optim"}
 # bf16 autocast, A = hipBLASLt / flash SDPA vs the catalogue's REF, 50 steps, MI350X, 2026-12-16). One model:
 # re-calibrate on a clean pair of the user's (--calibrate) when the verdict is marginal.
 FLOOR = {"act": 0.06, "grad": 0.37, "param": 1.5e-3}
+# the same in lockstep (every step from the same state: one step's numerics, nothing accumulated) -- p99 of a clean
+# lockstep pair, same model and arms, steps 1-3, 2026-12-16
+LOCKSTEP_FLOOR = {"act": 0.03, "grad": 0.2, "param": 1.5e-4}
 X = 5.0       # x the run-to-run noise (A vs A2)
 M = 5.0       # x the event's median over the kind: an outlier tensor
 P = 5.0       # x the median of its peers (the same parameter / module in the other layers, >= 4 of them)
@@ -58,7 +64,8 @@ PERSIST = 3   # consecutive events of its kind a tensor must stay flagged
 H = 5.0       # x the median of the tensor's own earlier rel (>= 3 earlier events): a tensor noisy by nature
 #               (2026-12-16 clean, seed 1: k_proj.bias -- its true gradient is 0, softmax ignores a per-row shift,
 #               so A and REF differ by pure rounding: rel 1.28 at step 7, 3.45 x the threshold without this term)
-GRAD_X = 2.0  # a weight first: its gradient at that step >= this x the gradients' median -> the cause is bwd
+GRAD_X = 1.5  # a weight first: its gradient at that step >= this x the gradients' median -> the cause is bwd
+#               (an optimizer fault leaves the gradients at ~1 x; the down_proj GEMM bias in lockstep: 1.96 x)
 # FLOOR / P / PERSIST chosen on that clean pair and a planted wgrad bias (layers 10, 12, 14) of the same run: every
 # floor in {grad .2, .37} x {act .05, .06} x {param 1e-3, 1.5e-3} with P = 5, PERSIST = 3 gives clean NONE_ABOVE
 # and planted FIRST step 0 bwd 10,12,14; PERSIST = 2 or P = 3 flag the clean pair late (steps 2-22: two correct
@@ -102,8 +109,12 @@ def events(*runs):
     return sorted(keys, key=lambda e: (e[0], ORDER.get(e[1], 9)))
 
 
+PEER = re.compile(r"((?:^|\.)(?:layers|layer|h|blocks|block)\.)\d+\.")
+
+
 def peer(name):
-    return LAYER.sub(".#.", "." + name + ".")
+    """The name with its layer index as # (model.layers.#.mlp.up_proj.weight): the same tensor in every layer."""
+    return PEER.sub(r"\1#.", "." + name + ".")
 
 
 def compare(a, a2, r, floor=None, x=X, m=M, pm=P, persist=PERSIST, h=H):
@@ -136,7 +147,20 @@ def compare(a, a2, r, floor=None, x=X, m=M, pm=P, persist=PERSIST, h=H):
                 flagged[n] = (v / thr if thr > 0 else float("inf"), v, thr)
         noise = _median([v for v in aa.values() if v is not None]) if aa else 0.0
         kthr = max(floor.get(kind, 0.0), x * noise)
-        rows.append((e, flagged, {"median": med, "threshold": kthr, "global": med > kthr, "n": len(ar), "rel": ar}))
+        # a whole peer group far above the rest: the same op in every layer -- a kernel wrong for one shape, which
+        # the peer term hides (every peer is off alike)
+        classes = {}
+        for g, vals in groups.items():
+            if len(vals) < 4:
+                continue
+            rest = _median([v for n, v in ar.items() if peer(n) != g and math.isfinite(v)])   # the others
+            # a median over >= 4 tensors is steadier than one tensor: a quarter of the floor (2026-12-16 lockstep, a
+            # GEMM bias on down_proj's weight gradient: the group 6-7 x the rest, its median at 0.99 x the floor)
+            cthr = max(0.25 * floor.get(kind, 0.0), m * rest)
+            if pmed[g] > cthr and (a2 is None or _median([a2r.get(n) or 0.0 for n in ar if peer(n) == g]) > cthr):
+                classes[g] = pmed[g]
+        rows.append((e, flagged, {"median": med, "threshold": kthr, "global": med > kthr, "n": len(ar), "rel": ar,
+                                  "classes": classes}))
     # persistence: flagged at the tensor's next PERSIST - 1 events of the same kind too -- an event too close to
     # the end to show that is not judged (2026-12-16 clean, seed 2: a lone flag at the last step)
     nxt = {}
@@ -149,21 +173,34 @@ def compare(a, a2, r, floor=None, x=X, m=M, pm=P, persist=PERSIST, h=H):
         if keep:
             res = {"result": "FIRST", "step": e[0], "kind": e[1], "phase": PHASE[e[1]], "flagged": keep,
                    "median": kl["median"], "events": len(rows)}
-            if e[1] == "param":
-                # Adam normalises the gradient: a backward error under the grad floor can still move the weights
-                # past theirs. The same tensors' gradients at this step, against all gradients: elevated -> bwd
-                g = next((rw for rw in rows if rw[0] == (e[0], "grad")), None)
-                mine = _median([g[2]["rel"][n] for n in keep if n in g[2]["rel"]]) if g is not None else 0.0
-                if mine > 0:      # a zero background (deterministic, the same kernels): any gradient gap counts
-                    gr = mine / g[2]["median"] if g[2]["median"] > 0 else float("inf")
-                    res["grad_ratio"] = gr
-                    if gr >= GRAD_X:
-                        res["phase"] = "bwd"
+            _phase_fix(res, rows, e, list(keep))
+            return res
+        cls = {g: v for g, v in kl["classes"].items() if full and all(g in rows[k][2]["classes"] for k in js)}
+        if cls:
+            g = max(cls, key=cls.get)
+            members = [n for n in kl["rel"] if peer(n) == g]
+            res = {"result": "CLASS", "step": e[0], "kind": e[1], "phase": PHASE[e[1]], "group": g.strip("."),
+                   "group_median": cls[g], "median": kl["median"], "tensors": len(members), "events": len(rows)}
+            _phase_fix(res, rows, e, members)
             return res
         if kl["global"] and full and all(rows[k][2]["global"] for k in js):
             return {"result": "GLOBAL", "step": e[0], "kind": e[1], "phase": PHASE[e[1]], "median": kl["median"],
                     "threshold": kl["threshold"], "events": len(rows)}
     return {"result": "NONE_ABOVE" if rows else "NO_OVERLAP", "events": len(rows)}
+
+
+def _phase_fix(res, rows, e, names):
+    """Adam normalises the gradient: a backward error under the grad floor can still move the weights past
+    theirs. A weight first: the same tensors' gradients at this step, against all gradients -- elevated -> bwd."""
+    if e[1] != "param":
+        return
+    g = next((rw for rw in rows if rw[0] == (e[0], "grad")), None)
+    mine = _median([g[2]["rel"][n] for n in names if n in g[2]["rel"]]) if g is not None else 0.0
+    if mine > 0:          # a zero background (deterministic, the same kernels): any gradient gap counts
+        gr = mine / g[2]["median"] if g[2]["median"] > 0 else float("inf")
+        res["grad_ratio"] = gr
+        if gr >= GRAD_X:
+            res["phase"] = "bwd"
 
 
 def layers_of(names):
@@ -198,13 +235,22 @@ def main(argv=None):
     p.add_argument("--top", type=int, default=10)
     p.add_argument("--json")
     p.add_argument("--calibrate", action="store_true", help="the rel(A, REF) distribution of a clean pair")
+    p.add_argument("--steps", help="FROM-TO: judge only these steps (a lockstep window)")
+    p.add_argument("--lockstep", action="store_true", help="a lockstep wave: LOCKSTEP_FLOOR (one step's numerics)")
     args = p.parse_args(argv)
     a, r = load(args.a), load(args.ref)
+    if args.steps:
+        lo, _, hi = args.steps.partition("-")
+        keep = lambda ev: {k: v for k, v in ev.items() if int(lo) <= k[0] <= int(hi or lo)}  # noqa: E731
+        a, r = keep(a), keep(r)
     if args.calibrate:
         calibrate(a, r)
         return 0
     a2 = load(args.a2) if args.a2 else None
-    fl = {k: float(v) for k, _, v in (s.partition("=") for s in args.floor)}
+    if a2 is not None and args.steps:
+        a2 = keep(a2)
+    fl = dict(LOCKSTEP_FLOOR) if args.lockstep else {}
+    fl.update({k: float(v) for k, _, v in (s.partition("=") for s in args.floor)})
     res = compare(a, a2, r, fl, args.x, args.m, args.p, args.persist)
     if res["result"] == "FIRST":
         top = sorted(res["flagged"].items(), key=lambda kv: -kv[1][0])
@@ -216,6 +262,11 @@ def main(argv=None):
             line += " grad_ratio=%.3g" % res["grad_ratio"]
         res["layers"] = layers_of(res["flagged"])
         res["flagged"] = {n: list(v) for n, v in res["flagged"].items()}
+    elif res["result"] == "CLASS":
+        line = "CLASS step=%d phase=%s kind=%s group=%s tensors=%d group_median=%.3g median=%.3g" % (
+            res["step"], res["phase"], res["kind"], res["group"], res["tensors"], res["group_median"], res["median"])
+        if "grad_ratio" in res:
+            line += " grad_ratio=%.3g" % res["grad_ratio"]
     elif res["result"] == "GLOBAL":
         line = "GLOBAL step=%d phase=%s kind=%s median=%.3g threshold=%.3g" % (
             res["step"], res["phase"], res["kind"], res["median"], res["threshold"])

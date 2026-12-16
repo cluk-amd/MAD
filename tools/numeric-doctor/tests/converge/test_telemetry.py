@@ -157,6 +157,15 @@ check("weights first but their gradients elevated -> phase bwd, grad_ratio on th
 line, _ = result("--a", run("oA", 1, optim), "--a2", run("oA2", 2, optim), "--ref", run("oR", 3), "--m", "1000")
 check("weights first, gradients not elevated -> phase optim", "phase=optim" in line, line)
 
+def shape(t, kind, n):          # a GEMM wrong for one shape: every layer's up_proj weight gradient
+    return 0.8 if kind == "grad" and n.endswith("mlp.up_proj.weight") else 0.0
+
+
+line, _ = result("--a", run("sA", 1, shape), "--a2", run("sA2", 2, shape), "--ref", run("sR", 3))
+check("the same tensor off in every layer -> CLASS step 0 bwd, its group",
+      line.startswith("TELEMETRY_RESULT=CLASS step=0 phase=bwd kind=grad group=model.layers.#.mlp.up_proj.weight "
+                      "tensors=16"), line)
+
 _, out = result("--calibrate", "--a", run("calA", 1), "--ref", run("calR", 3))
 check("--calibrate: one line per kind", out.count("TELEMETRY_CALIBRATE kind=") == 3, out)
 

@@ -31,12 +31,16 @@ def child(case):
     model = torch.nn.Sequential()
     model.add_module("embed", torch.nn.Linear(16, 32))
     model.add_module("layers", torch.nn.ModuleList())
-    for _ in range(3):
-        model.layers.append(torch.nn.ModuleDict({"fc": torch.nn.Linear(32, 32)}))
+    import tiny_faults
+    for i in range(3):
+        cls = tiny_faults.BiasedLinear if (i == 1 and os.environ.get("ND_TEST_FAULT") == "mod") else torch.nn.Linear
+        model.layers.append(torch.nn.ModuleDict({"fc": cls(32, 32)}))
     model.add_module("head", torch.nn.Linear(32, 1))
     model = model.to(dev)
-    if os.environ.get("ND_TEST_FAULT") == "bwd":           # a biased wgrad in layer 1
-        model.layers[1]["fc"].weight.register_hook(lambda g: g + g.abs().mean())
+    step = [0]
+    if os.environ.get("ND_TEST_FAULT") in ("bwd", "bwd0"):  # a biased wgrad in layer 1 (bwd0: at step 0 only)
+        once = os.environ["ND_TEST_FAULT"] == "bwd0"
+        model.layers[1]["fc"].weight.register_hook(lambda g: g + g.abs().mean() if not once or step[0] == 0 else g)
     opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
     gen = torch.Generator().manual_seed(1)
     for _ in range(5):
@@ -48,11 +52,13 @@ def child(case):
         loss.backward()
         opt.step()
         opt.zero_grad()
+        step[0] += 1
     print("CHILD_DONE")
 
 
 def spawn(case, out, **env):
-    e = dict(os.environ, PYTHONPATH=os.path.join(SCRIPTS, "diff_tap") + ":" + SCRIPTS, ND_DIFF_OUT=out, **env)
+    e = dict(os.environ, PYTHONPATH=os.path.join(SCRIPTS, "diff_tap") + ":" + SCRIPTS + ":" + HERE, ND_DIFF_OUT=out,
+             **env)
     r = subprocess.run([sys.executable, os.path.abspath(__file__), "--child", case], env=e, capture_output=True,
                        text=True, timeout=600)
     return r.stdout + r.stderr
@@ -101,6 +107,52 @@ def main():
     line = compare("--a", runs["A"], "--a2", runs["A2"], "--ref", runs["REF"])
     check("planted wgrad bias in layer 1 -> FIRST step 0 bwd, layer 1",
           line.startswith("TELEMETRY_RESULT=FIRST step=0 phase=bwd") and " layers=1 " in line, line)
+
+    # ---- lockstep: the reference saves the state of steps 1-3, the others load it -------------------------
+    ls = os.path.join(tmp, "lockstep")
+    lk = dict(ND_DIFF_TELEMETRY="1", ND_DIFF_LOCKSTEP_DIR=ls, ND_DIFF_LOCKSTEP_FROM="1", ND_DIFF_LOCKSTEP_STEPS="3",
+              ND_DIFF_MODCHECK=r"^layers\.1\.fc$")
+    o = spawn("train", os.path.join(tmp, "LREF"), ND_DIFF_LOCKSTEP="save", **lk)
+    check("lockstep: the reference saves steps 1-3", all(os.path.isfile(os.path.join(ls, "state_%d.pt" % t))
+                                                         for t in (1, 2, 3)), o)
+    o = spawn("train", os.path.join(tmp, "L0"), ND_DIFF_LOCKSTEP="load", ND_TEST_FAULT="bwd0", **lk)
+    check("lockstep: a loader runs", "lockstep: loaded the state of step 3" in o and "CHILD_DONE" in o, o)
+
+    def ev(path, step, kind):
+        return next(json.loads(ln)["v"] for ln in open(path) if json.loads(ln)["step"] == step
+                    and json.loads(ln)["kind"] == kind)
+    sys.path.insert(0, SCRIPTS)
+    import telemetry_compare as tc
+    r1, l1 = ev(os.path.join(tmp, "LREF", "telemetry.jsonl"), 1, "grad"), ev(os.path.join(tmp, "L0", "telemetry.jsonl"),
+                                                                            1, "grad")
+    free = ev(os.path.join(tmp, "C", "telemetry.jsonl"), 1, "grad")
+    off = max(tc.rel(l1[n], r1[n]) for n in r1)
+    check("lockstep: a fault at step 0 only is gone at step 1 (the same state) -> step-1 gradients equal REF's",
+          off < 1e-6, off)
+
+    o = spawn("train", os.path.join(tmp, "LMOD"), ND_DIFF_LOCKSTEP="load", ND_TEST_FAULT="mod", **lk)
+    mc = [json.loads(ln) for ln in open(os.path.join(tmp, "LMOD", "modcheck.jsonl"))]
+    mr = [json.loads(ln) for ln in open(os.path.join(tmp, "LREF", "modcheck.jsonl"))]
+    a_out = [r for r in mc if r.get("result") == "out" and not r.get("summary")]
+    r_out = [r for r in mr if r.get("result") == "out" and not r.get("summary")]
+    check("module check: one record per window step, out / grad_in0 / grad.weight / grad.bias",
+          len(a_out) == 3 and {r["result"] for r in mc if not r.get("summary")} >= {"out", "grad_in0", "grad.weight"},
+          mc[:4])
+    check("module check: the biased module's output is far off float64 in A, not in REF",
+          min(r["rel"] for r in a_out) > 100 * max(r["rel"] for r in r_out), (a_out, r_out))
+    sa = next(r for r in mc if r.get("summary") and r["result"] == "out")
+    sr = next(r for r in mr if r.get("summary") and r["result"] == "out")
+    check("module check: A's error repeats (consistency ~1), REF's rounding does not",
+          sa["consistency"] > 0.9 and abs(sr["consistency"] or 0) < 0.5, (sa, sr))
+    rp = subprocess.run([sys.executable, os.path.join(SCRIPTS, "modcheck_replay.py"),
+                         os.path.join(tmp, "LMOD", "modcheck_layers.1.fc.pt"), "--iters", "5"],
+                        env=dict(os.environ, PYTHONPATH=HERE), capture_output=True, text=True)
+    check("replay of the reproducer without the model: WRONG, out", "MODCHECK_REPLAY_RESULT=WRONG worst=out" in rp.stdout,
+          rp.stdout + rp.stderr)
+    rp = subprocess.run([sys.executable, os.path.join(SCRIPTS, "modcheck_replay.py"),
+                         os.path.join(tmp, "LREF", "modcheck_layers.1.fc.pt"), "--iters", "5"],
+                        env=dict(os.environ, PYTHONPATH=HERE), capture_output=True, text=True)
+    check("replay of the reference's capsule: CLEAN", "MODCHECK_REPLAY_RESULT=CLEAN" in rp.stdout, rp.stdout + rp.stderr)
 
     print("TRAIN_TAP_TEST=%s %d %d" % ("FAIL" if fails else "PASS", n[0], len(fails)))
     return 1 if fails else 0
