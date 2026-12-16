@@ -192,11 +192,16 @@ for l in "${ARMLINES[@]}"; do
   a=${l%%|*}; case $a in flip_*) [ -s "$OUT/$a/outputs.jsonl" ] && args+=(--arm "${a#flip_}=$OUT/$a/outputs.jsonl") ;; esac
 done
 [ -n "${DTYPE:-}" ] && args+=(--dtype "$DTYPE")
+# no outputs (a trainer the tap does not see: Megatron calls torch.autograd.backward, never a scalar Tensor.backward
+# or clip_grad_norm_) still has telemetry / module / collective records to compare below -- not an early exit
+# (2026-12-17: every Megatron Locate wave stopped here)
+nout=""
 for f in "$OUT/A/outputs.jsonl" "$OUT/REF/outputs.jsonl"; do
-  [ -s "$f" ] || { echo "DIFF_WAVE_RESULT=NO_OUTPUTS switch=- dir=$OUT  ($f empty: the tap saw no generate / backward"\
-    "-- read ${f%/outputs.jsonl}.log; a hand-written loop: TAP=fwd, or FUNC=<the function returning the outputs>)"; exit 0; }
+  [ -s "$f" ] || nout="$f"
 done
-"$PY" "$ND_REPO_HOST/scripts/output_diff.py" "${args[@]}" | tee "$OUT/diff.txt"
+if [ -z "$nout" ]; then
+  "$PY" "$ND_REPO_HOST/scripts/output_diff.py" "${args[@]}" | tee "$OUT/diff.txt"
+fi
 if [ -n "${TELEMETRY:-}" ] && [ -s "$OUT/A/telemetry.jsonl" ] && [ -s "$OUT/REF/telemetry.jsonl" ]; then
   : > "$OUT/telemetry.txt"
   # one comparison per rank (telemetry.jsonl = rank 0, telemetry.r<k>.jsonl): A's rank k against REF's rank k
@@ -226,6 +231,8 @@ if [ -s "$OUT/A/modcheck.jsonl" ] && [ -s "$OUT/REF/modcheck.jsonl" ]; then   # 
     | tee "$OUT/modcheck.txt"
 fi
 [ "${LOCKSTEP:-0}" = 1 ] && [ "${LOCKSTEP_KEEP:-0}" != 1 ] && rm -f "$OUT"/lockstep/state_*.pt   # GBs per step
+[ -n "$nout" ] && { echo "DIFF_WAVE_RESULT=NO_OUTPUTS switch=- dir=$OUT  ($nout empty: the tap saw no generate / backward"\
+  "-- the records above still compared; a hand-written loop: TAP=fwd, or FUNC=<the function returning the outputs>)"; exit 0; }
 v=$(sed -n 's/^ND_DIFF verdict=\([A-Z_]*\).*/\1/p' "$OUT/diff.txt")
 sw=$(sed -n 's/^ND_DIFF_SWITCH=\([^ ]*\).*/\1/p' "$OUT/diff.txt")
 echo "DIFF_WAVE_RESULT=${v:-ERROR} switch=${sw:--} dir=$OUT"
