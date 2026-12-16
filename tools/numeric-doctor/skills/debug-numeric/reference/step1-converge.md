@@ -68,6 +68,11 @@ length only if they still want it. A log the built-in patterns (torchtitan, Mega
 read: `--re loss='<regex with groups (step, value)>'`. No logs at all: `<HORIZON>` = the shortest run the user says
 shows the gap. Ledger `<HORIZON>` and how derived.
 
+## The GPU check
+
+The seeds wave is the first GPU job, and nothing on this path runs the capture preflight: run `gpu_check.py --torch`
+once beside it (`step1-ask.md` *Verify `<ENV>` once*), so the report has the device line.
+
 ## Defaults and cost
 
 Seeds k = 3 per arm (decision 2026-12-16; 3 + 3 runs see a 3% drift ~85% of the time and never call a 1.5% one

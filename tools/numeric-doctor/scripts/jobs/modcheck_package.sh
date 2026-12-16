@@ -112,8 +112,10 @@ the stored high-precision one: \`rel\` = ||replay - reference|| / ||reference||.
 $( [ -n "${SWITCH_ENV:-}" ] && printf '    bash validate.sh        # WRONG as is, CLEAN with %s: VALIDATE_RESULT=PASS\n' "$SWITCH_ENV")
 
 Verified from the extracted tarball on $host ($(date +%F)): run.sh -> ${res:-no result}${SWITCH_ENV:+; validate.sh -> $val}.
-Image: ${IMAGE:-${SIF:-the profile's}}. The module's class must import in that image$( [ -d "$P/model_src" ] && printf ' (model_src/ holds its source file; run.sh puts it on PYTHONPATH)').
+Image: ${IMAGE:-${SIF:-as in the profile}}. The module class must import in that image$( [ -d "$P/model_src" ] && printf ' (model_src/ holds its source file; run.sh puts it on PYTHONPATH)').
 EOF
+# an empty README is a broken package, not a pass (2026-12-16: a heredoc expansion error left it empty, PASS)
+[ -s "$P/README.md" ] || { echo "MODCHECK_PACKAGE_RESULT=ERROR validate=$val tarball=- (README.md empty: the heredoc failed)"; exit 1; }
 # the README is part of the package: pack again (the verified files are unchanged)
 tar -czf "$tb" -C "$ART" "$NAME" || nd_die "tar failed"
 sha=$(sha256sum "$tb" | cut -d' ' -f1); size=$(stat -c %s "$tb")

@@ -41,7 +41,11 @@ def child(case):
     if os.environ.get("ND_TEST_FAULT") in ("bwd", "bwd0"):  # a biased wgrad in layer 1 (bwd0: at step 0 only)
         once = os.environ["ND_TEST_FAULT"] == "bwd0"
         model.layers[1]["fc"].weight.register_hook(lambda g: g + g.abs().mean() if not once or step[0] == 0 else g)
-    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    if os.environ.get("ND_TEST_FAULT") == "optim":
+        tiny_faults.install_foreach_adam_fault()
+        opt = torch.optim.AdamW(model.parameters(), lr=1e-3, foreach=True)
+    else:
+        opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
     gen = torch.Generator().manual_seed(1)
     for _ in range(5):
         x = torch.randn(64, 16, generator=gen).to(dev)
@@ -153,6 +157,21 @@ def main():
                          os.path.join(tmp, "LREF", "modcheck_layers.1.fc.pt"), "--iters", "5"],
                         env=dict(os.environ, PYTHONPATH=HERE), capture_output=True, text=True)
     check("replay of the reference's capsule: CLEAN", "MODCHECK_REPLAY_RESULT=CLEAN" in rp.stdout, rp.stdout + rp.stderr)
+
+    # ---- the optimizer check: a wrong foreach update against the float64 for-loop reference ---------------
+    lo = dict(lk, ND_DIFF_OPTCHECK="1", ND_DIFF_LOCKSTEP_DIR=os.path.join(tmp, "lockstep_opt"))
+    spawn("train", os.path.join(tmp, "OREF"), ND_DIFF_LOCKSTEP="save", **lo)
+    spawn("train", os.path.join(tmp, "OA"), ND_DIFF_LOCKSTEP="load", ND_TEST_FAULT="optim", **lo)
+    r = subprocess.run([sys.executable, os.path.join(SCRIPTS, "modcheck_compare.py"), "--a",
+                        os.path.join(tmp, "OA", "modcheck.jsonl"), "--ref", os.path.join(tmp, "OREF", "modcheck.jsonl")],
+                       capture_output=True, text=True)
+    last = (r.stdout.strip().splitlines() or [r.stderr])[-1]
+    check("optimizer check: the 1.3x foreach update -> WRONG optim:<param> update",
+          last.startswith("MODCHECK_RESULT=WRONG module=optim:") and " result=update " in last, r.stdout[-600:])
+    orecs = [json.loads(x) for x in open(os.path.join(tmp, "OREF", "modcheck.jsonl"))]
+    worst = max((x["rel"] for x in orecs if x.get("result") == "update" and not x.get("summary")), default=None)
+    check("optimizer check: the correct optimizer agrees with its float64 for-loop (rel < 1e-3)",
+          worst is not None and worst < 1e-3, worst)
 
     print("TRAIN_TAP_TEST=%s %d %d" % ("FAIL" if fails else "PASS", n[0], len(fails)))
     return 1 if fails else 0

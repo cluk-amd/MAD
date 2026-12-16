@@ -69,6 +69,7 @@ Ledger both lines. Then **step 6** packages and verifies it in one job -- never 
 package took 12 min and six retries -- user name, aiter's cache dir, a /tmp docker cannot see):
 
 ```bash
+$LG start 'step6[G1]'          # the packaging job is step 6's: open its visit first
 CAPSULE=diff/<job>/A/modcheck_<module>.pt SWITCH_ENV='<the switch, e.g. TORCH_BLAS_PREFER_HIPBLASLT=0>' \
   nd submit --name modpkg --gpus 1 --step 'step6[G1]' --wait 240 -- modcheck_package.sh
 # MODCHECK_PACKAGE_RESULT=<WRONG|CLEAN|ERROR> validate=<PASS|FAIL|-> tarball=<ART>/repro-mod-<module>.tar.gz

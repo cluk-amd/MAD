@@ -49,6 +49,10 @@ The run script `docker run`s / `podman run`s / `apptainer exec`s the model itsel
 * the **image** goes to the profile: the one it runs, or -- when it builds a `Dockerfile` that only sets `ENV` and copies files (preflight: `no build needed`) -- that Dockerfile's base;
 * docker / podman **runtime flags nd already sets**: `--device=/dev/kfd /dev/dri`, `--group-add`, `--user`, `--security-opt seccomp=unconfined`, `--ipc=host`, `--network=host` and `--shm-size` (`DOCKER_SHM`, default 64g: a smaller value is covered) -- drop them; any other flag goes to `DOCKER_ARGS` / `PODMAN_ARGS`;
 * its **container flags** (`apptainer exec --cleanenv`, ...) to `APPTAINER_FLAGS`, and every `-e K=V` / `--env K=V` / Dockerfile `ENV` to `EXTRA_ENV`, except what `nd` sets itself (`USER`, `LOGNAME`, `HOME`, `HIP_VISIBLE_DEVICES`, `TORCHINDUCTOR_CACHE_DIR`);
+* its **preparation** -- a warm-up run, a cache folder it creates and mounts (aiter's JIT kernels, a dataset
+  cache): the folder goes to `EXTRA_ENV` as `$ND_ART/<dir>` (`VAR=$ND_ART/<dir>`; nd resolves it per run), and the
+  warm-up runs once as a job before the first wave (2026-12-16: left out, every MXFP4 arm of the first wave died
+  at `import aiter`);
 * the **command** it runs in the container, with the chosen arm's arguments (its arms table row for `run.sh <arm>`), is the model command of step 2's spec and step 4's lines, with `$ND_REPO` paths.
 
 `nd` handles the image's `ENTRYPOINT`: a program entrypoint (vLLM's `["vllm", "serve"]`) is cleared (`DOCKER_ENTRYPOINT=auto`), a shell wrapper kept. Ledger the unwrapped command beside the user's (e.g. `run.sh` -> `python3 $ND_REPO/examples/inference/deepseek_mla_decode_wrong/mla_decode_serve.py --seed 0 ...`).

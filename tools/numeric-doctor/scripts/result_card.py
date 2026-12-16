@@ -260,7 +260,9 @@ def convergence(led):
         for pool in ([l for l in led if re.search(r"\sstep2\S*\s", l)], led):
             for l in pool:
                 m = re.search(rx, l)
-                if m:
+                # a wave that gave no verdict (NO_OUTPUTS, ERROR: the model did not run) is not the answer --
+                # 2026-12-16 the first, failed wave was taken
+                if m and not re.search(r"=(NO_OUTPUTS|ERROR|NO_OVERLAP|NEED_SEEDS|CMD_PINS_SWITCH)\b", m.group(0)):
                     return m.group(1)
         return None
     c = {"wave": first(r"\bCONVERGE_WAVE_RESULT=([A-Z_]+)"), "switch": first(r"\bCONVERGE_WAVE_RESULT=DIVERGE switch=([\w,]+)"),
@@ -282,6 +284,12 @@ def merge(new, old):
     if old.get("bug", {}).get("verdict_confirmed"):
         new["bug"]["verdict"] = old["bug"]["verdict"]
         new["bug"]["verdict_confirmed"] = True
+    # no capsule names a kernel on the convergence path (module reproducer): the bug's kernel is the one the
+    # root cause located (2026-12-16: bug.kernel left empty -> DIFFERENT against the card)
+    lk = (new.get("root_cause", {}).get("location") or {}).get("kernel")
+    if not new["bug"].get("kernel") and lk and lk != TODO:
+        new["bug"]["kernel"] = {"library": lk.split()[0] if " " in lk else None, "solution_index": None, "name": lk,
+                                "arch": None, "injected": None}
     return new
 
 

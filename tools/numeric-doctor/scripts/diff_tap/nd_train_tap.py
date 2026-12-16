@@ -175,11 +175,12 @@ def _act(mod, inp, out):
 
 
 def _guard(fn, *a):
-    """The module check never stops the run it watches: a failure is a line, not an exception in the user's step."""
+    """The module / optimizer check never stops the run it watches: a failure is a line, not an exception in the
+    user's step."""
     try:
         fn(*a)
     except Exception as e:                                    # noqa: BLE001
-        _say("module check failed at step %d: %r -- training continues" % (_T["step"], e))
+        _say("%s failed at step %d: %r -- training continues" % (getattr(fn, "__name__", "check"), _T["step"], e))
 
 
 def _on():
@@ -195,6 +196,7 @@ def _pre(opt, args, kwargs):
         return
     if _T["names"] is None:
         _discover(torch, opt)
+    _guard(nd_lockstep.opt_pre, torch, opt, _T["step"], _T["names"])
     if not _on():
         _T["acc"] = {}
         _guard(nd_lockstep.check, torch, _T["step"], os.environ["ND_DIFF_OUT"])
@@ -219,6 +221,7 @@ def _post(opt, args, kwargs):
     import torch
     if opt is not _T["opt"]:
         return
+    _guard(nd_lockstep.opt_post, torch, opt, os.environ["ND_DIFF_OUT"])
     if _on():
         with torch.no_grad():
             pv = {}

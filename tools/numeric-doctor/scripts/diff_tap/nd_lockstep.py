@@ -23,7 +23,15 @@
 # that is wrong the same way every call repeats its error (-> 1). <out>/modcheck.jsonl, one record per step and
 # result, and a summary per result at the window's end; <out>/modcheck_<module>.pt at the window's first step:
 # the module, its inputs, grad_output, autocast state and the float64 results -- the standalone reproducer
-# (scripts/modcheck_replay.py). A module called more than once per step (micro-batches, reuse): its parameter
+# (scripts/modcheck_replay.py).
+#
+# OPTIMIZER CHECK (ND_DIFF_OPTCHECK=1, in the lockstep window; ND_DIFF_OPTCHECK_MAX=<elements> (64M)): before
+# optimizer.step the parameters, their gradients and the optimizer's state are copied; after it, the same update is
+# recomputed in float64 by the same optimizer class run as a plain for-loop (foreach=False, fused=False) from
+# those copies, and each parameter's update is compared: records `module` = `optim:<param>`, `result` = `update`
+# in modcheck.jsonl (rel and, over the window, consistency) -- modcheck_compare.py reads them like a module's. A
+# fused / foreach optimizer kernel that computes the update wrong shows here; a wrong hyperparameter does not
+# (both sides use the run's): that is run_diff.py's. A module called more than once per step (micro-batches, reuse): its parameter
 # gradients sum over the calls and are not compared (`multi_call`).
 import copy
 import json
@@ -156,6 +164,70 @@ def _pgrad(name, pn, par):
     r.setdefault("pgrad", {})["grad." + pn] = par.grad.detach().clone()
 
 
+_O = {"snap": None}
+
+
+def opt_pre(torch, opt, t, names):
+    """Before optimizer step t: copy what the update is computed from (ND_DIFF_OPTCHECK)."""
+    _O["snap"] = None
+    if os.environ.get("ND_DIFF_OPTCHECK") != "1" or not in_window(t):
+        return
+    cap = int(float(os.environ.get("ND_DIFF_OPTCHECK_MAX", str(64 << 20))))
+    picked, total = [], 0
+    for gi, grp in enumerate(opt.param_groups):
+        for p in grp["params"]:
+            if p.grad is None or total + p.numel() > cap:
+                continue
+            picked.append((gi, p))
+            total += p.numel()
+    st = {}
+    for gi, p in picked:
+        s0 = opt.state.get(p, {})
+        st[id(p)] = {k: (v.detach().clone() if torch.is_tensor(v) else v) for k, v in s0.items()}
+    _O["snap"] = {"t": t, "params": [(gi, p, p.detach().clone(), p.grad.detach().clone(), st[id(p)]) for gi, p in picked],
+                  "names": names}
+
+
+def opt_post(torch, opt, out_dir):
+    """After the step: the float64 for-loop reference of the same update, per parameter."""
+    snap, _O["snap"] = _O["snap"], None
+    if not snap:
+        return
+    BUSY[0] = True
+    try:
+        recs = []
+        for gi, p, p0, g0, s0 in snap["params"]:
+            import inspect
+            accepted = inspect.signature(type(opt).__init__).parameters
+            # only what the constructor takes: a group also holds internal keys (AdamW: decoupled_weight_decay)
+            hp = {k: v for k, v in opt.param_groups[gi].items() if k != "params" and k in accepted}
+            for k in ("foreach", "fused", "capturable", "differentiable"):
+                if k in hp:
+                    hp[k] = False
+            q = torch.nn.Parameter(p0.double())
+            ref = type(opt)([q], **hp)
+            if s0:
+                ref.state[q] = {k: (v.double() if torch.is_tensor(v) and v.is_floating_point() else
+                                    (v.clone() if torch.is_tensor(v) else v)) for k, v in s0.items()}
+            q.grad = g0.double()
+            ref.step()
+            d_ref = (q.detach() - p0.double()).reshape(-1)
+            d_act = (p.detach().double() - p0.double()).reshape(-1)
+            e = d_act - d_ref
+            den = d_ref.norm().item()
+            rel = e.norm().item() / den if den > 0 else (0.0 if e.norm().item() == 0 else float("inf"))
+            name = "optim:" + snap["names"].get(id(p), "?")
+            stride = max(1, -(-e.numel() // _CAP))
+            _L["errs"].setdefault((name, "update"), []).append(e[::stride].float().cpu())
+            recs.append({"step": snap["t"], "module": name, "result": "update", "rel": rel, "calls": 1,
+                         "ref": "fp64-forloop"})
+        _append(out_dir, recs)
+    finally:
+        BUSY[0] = False
+    if snap["t"] == window()[1] - 1:
+        _summary(out_dir, optim=True)
+
+
 def set_step(t):
     _L["step"] = t
     _L["rec"] = {}
@@ -257,9 +329,12 @@ def _append(out_dir, recs):
     _L["file"].flush()
 
 
-def _summary(out_dir):
+def _summary(out_dir, optim=False):
+    """Per result, the window's error consistency; the module check's results, or (optim=True) the optimizer's."""
     recs = []
     for (name, k), es in _L["errs"].items():
+        if name.startswith("optim:") != optim:
+            continue
         cos = []
         for i in range(len(es)):
             for j in range(i + 1, len(es)):

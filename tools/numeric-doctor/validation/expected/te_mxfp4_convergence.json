@@ -16,7 +16,7 @@
  "bug": {
   "verdict": "KERNEL_BUG",
   "verdict_confirmed": true,
-  "op": "transformer_engine Linear under MXFP4BlockScaling (quantize via the Triton cast-transpose)",
+  "op": null,
   "geometry": null,
   "kernel": {
    "library": "transformer_engine",
@@ -80,5 +80,5 @@
   "nan_kind": null,
   "nan_origin": "system"
  },
- "notes": "Card from the 2026-12-16 blind skill run (evidence[0]) and the tool-level validation before it. A run that ships only the NVTE_USE_CAST_TRANSPOSE_TRITON=0 workaround compares REFINED on fix (an alternative)."
+ "notes": "Card from the 2026-12-16 blind skill run (evidence[0]) and the tool-level validation before it. A run that ships only the NVTE_USE_CAST_TRANSPOSE_TRITON=0 workaround compares REFINED on fix (an alternative). bug.op is open (which module the check names varies: proj, fc2, layers.0 / layers.3)."
 }
