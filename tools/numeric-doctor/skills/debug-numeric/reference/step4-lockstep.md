@@ -38,6 +38,13 @@ nd wait lockstep --max 240     # TELEMETRY_RESULT=..., MODCHECK_RESULT=... befor
 | `CLEAN results=<n>` | the checked modules compute alike in A and REF | the fault is elsewhere: another module (*Locate*'s next tensors, a parent block), or not in a module's arithmetic -- the optimizer (`phase=optim`: the `optimizer` switch), a collective, the data |
 | `NO_OVERLAP` | the arms checked different modules | the same `MODCHECK` on every arm (diff_wave does it) |
 
+**TransformerEngine modules** refuse float64: they are recomputed in float32 (`ref` on each record), with TE's
+fp8 / fp4 recipe of the call recorded for the replay. **In fp8 / fp4 the ratio is the evidence, not the
+consistency**: a correct quantizer rounds the same way every step, so REF's errors repeat too (2026-12-16, native
+MXFP4: consistency 0.63-0.71 with ratio 1; the Triton cast-transpose: ratio 32, consistency 0.95). And in such a
+run *Locate* often says `GLOBAL fwd`: two quantizers that are both correct already round differently everywhere --
+the module check is what separates a wrong kernel from a different rounding.
+
 What it can and cannot see: the float64 recompute runs the **same code** at high precision, so it finds a kernel
 or precision fault (a wrong GEMM, a lossy cast, a fused op's error) -- not a wrong formula, which float64
 reproduces (that one shows as A and REF agreeing with float64 while the curves differ: a model / config bug,
@@ -66,7 +73,14 @@ the attention backend's kernel; a norm -> its fused kernel (`step5-kinds.md` twi
 validated twice -- the replay `CLEAN`, and a seeds wave of A with the fix `SAME` against REF
 (`step2-converge.md`).
 
-## Validated (2026-12-16, Qwen2.5-0.5B fine-tune, MI350X, `tests/converge`)
+## Validated (2026-12-16, MI350X)
+
+**A real bug** (ROCm/TransformerEngine#665, open; `examples/training/te_mxfp4_convergence`): the seeds wave
+`DIVERGE switch=te_triton`; *Locate* `GLOBAL step=0 phase=fwd`; lockstep `MODCHECK_RESULT=WRONG layers.3.proj
+grad.weight ratio 32.5` (out 10x); the reproducer replays `WRONG` (rel 1.56) with the Triton cast-transpose and
+`CLEAN` (rel 0.158, plain fp4 error) without it.
+
+**A planted bias** (Qwen2.5-0.5B fine-tune, `tests/converge`):
 
 A GEMM bias planted on one shape (down_proj's weight gradient, 0.1 x its rms, fixed signs, hipBLASLt only -- below
 the capture's per-call floor): the seeds wave `NOISE_TOO_HIGH` at 600 steps; free-running *Locate* `CLASS

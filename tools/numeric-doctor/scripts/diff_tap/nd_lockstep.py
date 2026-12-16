@@ -13,7 +13,9 @@
 # MODULE CHECK (ND_DIFF_MODCHECK=<regex on module names>, ND_DIFF_MODCHECK_MAX=<n> (2), in the lockstep window):
 # for each matching module (the first n), its first call of the step is recorded -- inputs, output, autocast
 # state; its full backward hook gives grad_output and grad_input; its parameters' gradients come from
-# post-accumulate-grad hooks. The same call is recomputed in float64 (a deep copy of the module, autocast off), and each
+# post-accumulate-grad hooks. The same call is recomputed in float64 (a deep copy of the module, autocast and
+# TransformerEngine's fp8 / fp4 autocast off; float32 for a module that refuses float64 -- TE's: `ref` on each
+# record; a recompute that fails writes an `error` record), and each
 # result -- out, grad_in<i>, grad.<param> (read by a post-accumulate-grad hook, before any clip_grad_norm_ the
 # script applies: in the optimizer's pre-hook the gradients are already clipped) -- is compared: rel = ||actual - ref|| / ||ref||, and the error vector
 # (a fixed-stride subsample) is kept across the window: `consistency` = the mean pairwise cosine of a result's
@@ -27,6 +29,7 @@ import copy
 import json
 import os
 import re
+import sys
 import time
 
 BUSY = [False]                      # True while the float64 recompute runs: the telemetry ignores those calls
@@ -120,7 +123,22 @@ def _fwd(torch, name, mod, inp, out):
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     _L["rec"][name] = {"calls": 1, "inputs": [_det(x) for x in inp],
                        "out": _det(out[0] if isinstance(out, (tuple, list)) else out),
-                       "autocast": (torch.is_autocast_enabled(dev), torch.get_autocast_dtype(dev), dev)}
+                       "autocast": (torch.is_autocast_enabled(dev), torch.get_autocast_dtype(dev), dev),
+                       "te_recipe": _te_recipe()}
+
+
+def _te_recipe():
+    """TransformerEngine's fp8 / fp4 autocast recipe in force at this call, or None."""
+    if "transformer_engine.pytorch" not in sys.modules:
+        return None
+    try:
+        try:
+            from transformer_engine.pytorch.quantization import FP8GlobalStateManager as G
+        except ImportError:
+            from transformer_engine.pytorch.fp8 import FP8GlobalStateManager as G
+        return G.get_fp8_recipe() if G.is_fp8_enabled() else None
+    except Exception:                                         # noqa: BLE001
+        return None
 
 
 def _bwd(name, gi, go):
@@ -157,7 +175,12 @@ def check(torch, t, out_dir):
                 actual["grad_in%d" % i] = g
         if r["calls"] == 1:
             actual.update(r.get("pgrad", {}))
-        ref = _ref64(torch, m, r)
+        try:
+            ref, ref_dtype = _ref64(torch, m, r)
+        except Exception as e:                                # noqa: BLE001
+            _append(out_dir, [{"step": t, "module": name, "error": repr(e)[:300]}])
+            _say("module check: the high-precision recompute of %s failed: %r" % (name, e))
+            continue
         recs = []
         for k, v in actual.items():
             if k not in ref or v is None or ref[k] is None:
@@ -167,11 +190,19 @@ def check(torch, t, out_dir):
             rel = e.norm().item() / den if den > 0 else float("inf")
             stride = max(1, -(-e.numel() // _CAP))
             _L["errs"].setdefault((name, k), []).append(e[::stride].float().cpu())
-            recs.append({"step": t, "module": name, "result": k, "rel": rel, "calls": r["calls"]})
+            recs.append({"step": t, "module": name, "result": k, "rel": rel, "calls": r["calls"], "ref": ref_dtype})
         _append(out_dir, recs)
         if name not in _L["saved"]:
             _L["saved"].add(name)
-            _save_repro(torch, out_dir, name, m, r, ref, actual)
+            try:
+                _save_repro(torch, out_dir, name, m, r, ref, actual)
+            except Exception as e:                            # noqa: BLE001
+                safe = re.sub(r"[^\w.-]", "_", name)
+                part = os.path.join(out_dir, "modcheck_%s.pt" % safe)
+                if os.path.exists(part):
+                    os.remove(part)                          # a half-written file is not a reproducer
+                _append(out_dir, [{"step": t, "module": name, "error": "reproducer not saved: %r" % e}])
+                _say("module check: could not save the reproducer of %s: %r" % (name, e))
     if t == window()[1] - 1:
         _summary(out_dir)
 
@@ -188,26 +219,33 @@ def _bare(m):
 
 
 def _ref64(torch, m, r):
-    BUSY[0] = True
-    try:
-        m64 = _bare(m).double()
-        ins = [x.detach().double().requires_grad_(x.is_floating_point()) if torch.is_tensor(x) and x.is_floating_point()
-               else x for x in r["inputs"]]
-        dev = r["autocast"][2]
-        with torch.enable_grad(), torch.autocast(dev, enabled=False):
-            out = m64(*ins)
-            o = out[0] if isinstance(out, (tuple, list)) else out
-            torch.autograd.backward(o, r["grad_out"][0].double())
-        ref = {"out": o.detach()}
-        for i, x in enumerate(ins):
-            if torch.is_tensor(x) and x.requires_grad and x.grad is not None:
-                ref["grad_in%d" % i] = x.grad.detach()
-        for pn, p in m64.named_parameters():
-            if p.grad is not None:
-                ref["grad." + pn] = p.grad.detach()
-        return ref
-    finally:
-        BUSY[0] = False
+    """The call again in float64 (autocast and TE's fp8 / fp4 autocast off) -> (results, "fp64"); a module that
+    refuses float64 (TransformerEngine's) in float32 -> (results, "fp32")."""
+    last = None
+    for dt, tag in ((torch.float64, "fp64"), (torch.float32, "fp32")):
+        BUSY[0] = True
+        try:
+            mh = _bare(m).to(dt)
+            ins = [x.detach().to(dt).requires_grad_(True) if torch.is_tensor(x) and x.is_floating_point() else x
+                   for x in r["inputs"]]
+            dev = r["autocast"][2]
+            with torch.enable_grad(), torch.autocast(dev, enabled=False):
+                out = mh(*ins)
+                o = out[0] if isinstance(out, (tuple, list)) else out
+                torch.autograd.backward(o, r["grad_out"][0].to(dt))
+            ref = {"out": o.detach().double()}
+            for i, x in enumerate(ins):
+                if torch.is_tensor(x) and x.requires_grad and x.grad is not None:
+                    ref["grad_in%d" % i] = x.grad.detach().double()
+            for pn, p in mh.named_parameters():
+                if p.grad is not None:
+                    ref["grad." + pn] = p.grad.detach().double()
+            return ref, tag
+        except Exception as e:                                # noqa: BLE001
+            last = e
+        finally:
+            BUSY[0] = False
+    raise last
 
 
 def _append(out_dir, recs):
@@ -235,12 +273,53 @@ def _summary(out_dir):
     _append(out_dir, recs)
 
 
+def _picklable(m):
+    """Local functions a module keeps cannot be pickled -- TransformerEngine's init_method closure, used only at
+    construction, sits on the module and on its weight Parameters' Python attributes: set to None on this copy
+    (in attributes of the modules, their tensors and the objects they hold, and inside dicts / lists) so the module
+    can be saved as the reproducer."""
+    import functools
+    import types
+    seen = set()
+
+    def local(v):
+        f = v.func if isinstance(v, functools.partial) else v
+        return isinstance(f, types.FunctionType) and "<locals>" in getattr(f, "__qualname__", "")
+
+    def scrub(v, depth):
+        if local(v):
+            return None
+        if depth > 5 or id(v) in seen or isinstance(v, (str, bytes, int, float, bool, type, types.ModuleType)):
+            return v
+        seen.add(id(v))
+        if isinstance(v, dict):
+            for k in list(v):
+                v[k] = scrub(v[k], depth + 1)
+        elif isinstance(v, list):
+            v[:] = [scrub(x, depth + 1) for x in v]
+        else:
+            d = getattr(v, "__dict__", None)              # modules, Parameters' Python attributes, helper objects
+            if isinstance(d, dict):
+                for k in list(d):
+                    nv = scrub(d[k], depth + 1)
+                    if nv is not d[k]:
+                        try:
+                            setattr(v, k, nv)
+                        except Exception:                    # noqa: BLE001
+                            d[k] = nv
+        return v
+
+    scrub(m, 0)
+    return m
+
+
 def _save_repro(torch, out_dir, name, m, r, ref, actual):
     safe = re.sub(r"[^\w.-]", "_", name)
     path = os.path.join(out_dir, "modcheck_%s.pt" % safe)
-    torch.save({"module_name": name, "module": _bare(m).cpu(), "inputs": [x.cpu() if torch.is_tensor(x) else x
+    torch.save({"module_name": name, "module": _picklable(_bare(m).cpu()), "inputs": [x.cpu() if torch.is_tensor(x) else x
                                                                                    for x in r["inputs"]],
                 "grad_out": r["grad_out"][0].cpu(), "autocast": (r["autocast"][0], r["autocast"][1]),
+                "te_recipe": r.get("te_recipe"),
                 "device": r["autocast"][2], "ref64": {k: v.cpu() for k, v in ref.items()},
                 "actual": {k: v.cpu() for k, v in actual.items()}, "calls": r["calls"]}, path)
     _say("module check: reproducer %s" % path)

@@ -51,3 +51,12 @@ valid fix among several and the choice varies between runs of the same example, 
 level alone needs reading before it is called a regression: open the run's `fix/` and see whether it validated.
 
 A card edit is always proposed to the user and never applied by a validation run.
+
+`te_mxfp4_convergence.json` (2026-12-16) is the first **convergence** card: no NaN, a run that converges worse
+than its bf16 counterpart. It carries a `convergence` block -- the seeds wave's verdict and switch
+(`step2-converge.md`), *Locate*'s result and the module check's (`step4-lockstep.md`) -- of which `switch` is
+judged with the bug (a run naming another switch compares DIFFERENT) and the rest are notes; `reproduced_by` is
+`modcheck` (the module reproducer). It was written from a tool-level validation -- every step run by hand as the
+step files say, not yet a skill session (its `evidence`); replace it from the first validation round. The upstream
+report (ROCm/TransformerEngine#665) names the wgrad operand only; the card's mechanism includes the forward,
+which the module check found wrong too (the recipe also sets the weights' row-wise shuffle the kernel ignores).

@@ -174,6 +174,14 @@ def _act(mod, inp, out):
         _T["acc"][name] = s if a is None else torch.cat([(a[:2] ** 2 + s[:2] ** 2).sqrt(), a[2:] + s[2:]])
 
 
+def _guard(fn, *a):
+    """The module check never stops the run it watches: a failure is a line, not an exception in the user's step."""
+    try:
+        fn(*a)
+    except Exception as e:                                    # noqa: BLE001
+        _say("module check failed at step %d: %r -- training continues" % (_T["step"], e))
+
+
 def _on():
     every = int(os.environ.get("ND_DIFF_TELEMETRY", "1") or 1)
     return _T["step"] % max(every, 1) == 0
@@ -189,7 +197,7 @@ def _pre(opt, args, kwargs):
         _discover(torch, opt)
     if not _on():
         _T["acc"] = {}
-        nd_lockstep.check(torch, _T["step"], os.environ["ND_DIFF_OUT"])
+        _guard(nd_lockstep.check, torch, _T["step"], os.environ["ND_DIFF_OUT"])
         return
     with torch.no_grad():
         acc = {(_T["mods"][k][0] if k in _T["mods"] else None) if not isinstance(k, str) else k: v
@@ -204,7 +212,7 @@ def _pre(opt, args, kwargs):
                     n = _T["names"].get(id(p), "?")
                     g[n] = _summ(torch, n, p.grad)
         _write(torch, "grad", g)
-    nd_lockstep.check(torch, _T["step"], os.environ["ND_DIFF_OUT"])
+    _guard(nd_lockstep.check, torch, _T["step"], os.environ["ND_DIFF_OUT"])
 
 
 def _post(opt, args, kwargs):

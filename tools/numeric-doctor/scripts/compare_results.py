@@ -189,6 +189,15 @@ def compare(A, B):
             continue
         row("bug", k, cmp_scalar(ba.get(k), bb.get(k)), ba.get(k), bb.get(k))
     row("bug", "kernel", cmp_kernel(ka, kb), ka, kb)
+    va, vb = A.get("convergence") or {}, B.get("convergence") or {}
+    if va or vb:
+        # a convergence investigation: the switch the seeds wave named is judged like the kernel; where it was
+        # located and what the module check said are notes
+        row("bug", "convergence.switch", cmp_scalar(va.get("switch"), vb.get("switch")), va.get("switch"),
+            vb.get("switch"))
+        for k in ("wave", "metric", "locate", "modcheck"):
+            if va.get(k) != vb.get(k):
+                row("notes", "convergence." + k, "-", str(va.get(k))[:70], str(vb.get(k))[:70])
 
     ra, rb = A.get("root_cause", {}), B.get("root_cause", {})
     for k in ("status", "component"):

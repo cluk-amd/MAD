@@ -5,7 +5,8 @@
 
 The file (written by scripts/diff_tap/nd_lockstep.py at the lockstep window's first step) holds one call of one
 module: the module itself (its class must be importable here: the model's own image), its inputs, the gradient
-its output received, the autocast state of the run, and the float64 results of the same call. The replay runs
+its output received, the autocast state of the run (torch's and TransformerEngine's fp8 / fp4 recipe), and the
+float64 (TE modules: float32) results of the same call. The replay runs
 the call -- forward under the run's autocast, backward with that gradient -- `--iters` times on the device and
 compares each result (out, grad_in<i>, grad.<param>) with the float64 one:
 
@@ -22,13 +23,24 @@ import argparse
 import sys
 
 
+def _te_autocast(recipe):
+    """TransformerEngine's fp8 / fp4 autocast with the run's recipe (None: no-op)."""
+    import contextlib
+    if recipe is None:
+        return contextlib.nullcontext()
+    import transformer_engine.pytorch as te
+    if hasattr(te, "fp8_autocast"):
+        return te.fp8_autocast(enabled=True, fp8_recipe=recipe)
+    return te.autocast(enabled=True, recipe=recipe)
+
+
 def run(torch, rec, dev):
     m = rec["module"].to(dev)
     m.zero_grad(set_to_none=True)          # every iteration starts clean: parameter gradients accumulate
     ins = [x.to(dev).detach().requires_grad_(x.is_floating_point()) if torch.is_tensor(x) and x.is_floating_point()
            else (x.to(dev) if torch.is_tensor(x) else x) for x in rec["inputs"]]
     enabled, dtype = rec["autocast"]
-    with torch.autocast(dev, dtype=dtype, enabled=enabled):
+    with torch.autocast(dev, dtype=dtype, enabled=enabled), _te_autocast(rec.get("te_recipe")):
         out = m(*ins)
     o = out[0] if isinstance(out, (tuple, list)) else out
     torch.autograd.backward(o, rec["grad_out"].to(dev))

@@ -29,6 +29,10 @@ def load(path):
             if not line.strip():
                 continue
             r = json.loads(line)
+            if "error" in r:                       # a recompute or a reproducer that failed: said, not compared
+                print("MODCHECK_ERROR arm=%s step=%s module=%s %s" % (path.split("/")[-2] if "/" in path else path,
+                                                                    r.get("step"), r["module"], r["error"][:200]))
+                continue
             key = (r["module"], r["result"])
             if r.get("summary"):
                 cons[key] = r.get("consistency")

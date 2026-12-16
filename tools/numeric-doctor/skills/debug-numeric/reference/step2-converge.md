@@ -25,7 +25,16 @@ component and would cost k runs for nothing. Add them by what the run uses (the 
 script): `EXTRA=train` is all of them, or name them -- `optimizer` (fused / foreach -> for-loop: any training
 run), `deterministic`, `te_fp8` / `te_triton` (TransformerEngine installed and used: fp8 / MX recipes, ROCm's
 Triton cast-transpose), `fa_bwd_asm` (Dao flash-attention's CK backend), `nccl_proto` (world size > 1), and
-`fp32` (autocast off: a precision question; weights stored in bf16 stay bf16).
+`fp32` (autocast off: a precision question; weights stored in bf16 stay bf16). **A low-precision recipe
+(fp8 / MXFP4) converging worse than bf16:** keep the recipe in REF -- add `te_triton` (and the kernel switches),
+not `te_fp8` -- so the bisection asks which kernel of the recipe, not whether 4 bits cost accuracy; a separate
+`ONLY=te_fp8` wave answers that question if the kernels come back clean (2026-12-16, the te_mxfp4_convergence
+example: native MXFP4 ended within 2% of bf16, the Triton cast-transpose path 22% above it).
+
+**The user's settings live in the environment, never in `CMD`**: a `VAR=value` in front of the command wins over
+the arm's environment, so every arm would run the user's value; the wave refuses it
+(`DIFF_WAVE_RESULT=CMD_PINS_SWITCH <VAR>`): put it in the profile (`nd profile ... EXTRA_ENV="VAR=value"`), as
+the run script's `-e VAR=value` is unwrapped (`step1-ask.md`).
 
 `image:` -- REF runs in the good image: a second wave with `ND_ENV=<good
 env.sh> ARMS=A` and the two waves' runs compared by hand:
@@ -37,8 +46,9 @@ python3 scripts/curve_compare.py --a <dir bad>/A.s*/outputs.jsonl --ref <dir goo
 **Curves.** By default the tap's `outputs.jsonl` (the loss of every scalar `backward()`, the grad norm of
 `clip_grad_norm_`). A trainer that computes them elsewhere (Megatron, a custom clip, a loss averaged over
 micro-batches): `CURVES=log` reads each run's log with the built-in patterns or `LOGRE` (one `NAME=REGEX` per line,
-groups (step, value)) -- an eval metric the trainer logs is one more `LOGRE` line. **`PAIRED=1`** only for a short
-horizon or a very noisy loss (seed i of A and of REF see the same batches; with 3 pairs the test has 2 degrees of
+groups (step, value)) -- an eval metric the trainer logs is one more `LOGRE` line. **`PAIRED=1`** for a short
+horizon or a very noisy loss (a loss that moves by more than ~10% from batch to batch: 2026-12-16, 3 unpaired seeds
+`NOISE_TOO_HIGH`, the same seeds paired `DIVERGE` at p < 0.001) (seed i of A and of REF see the same batches; with 3 pairs the test has 2 degrees of
 freedom and loses to the default when the runs drift apart -- `curve_compare.py`). Ledger the result line and
 `curve.txt`'s `CONVERGE_ARM` lines.
 

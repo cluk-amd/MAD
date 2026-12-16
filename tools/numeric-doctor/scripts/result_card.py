@@ -45,6 +45,7 @@ SCHEMA = 1
 ENUMS = {
     ("root_cause", "status"): {"FOUND", "NO_ROOT_CAUSE", "SKIPPED"},
     ("root_cause", "component"): {"hipblaslt", "rocblas", "triton", "inductor", "aiter", "ck", "miopen",
+                                  "transformer_engine",
                                   "rccl", "pytorch", "framework", "model_code", "model_config", "data",
                                   "hardware", "unknown"},
     ("fix", "status"): {"FIX", "WORKAROUND", "NO_FIX", "SKIPPED"},
@@ -210,6 +211,9 @@ def facts(A):
         by = "native"                   # step 5N's standalone reproducer (was "not_reproduced", 2026-11-23)
     else:
         by = (repro["result"] or "unknown").lower()
+    conv = convergence(led)
+    if conv and by in ("unknown", "not_reproduced", "none") and (conv.get("replay") or [""])[0].startswith("WRONG"):
+        by = "modcheck"                 # step4-lockstep.md's module reproducer, replayed WRONG without the model
     if by == "collective_capsules" and kern is None:
         kern = {"library": "framework", "solution_index": None, "name": primary and primary["op"],
                 "arch": None, "injected": None}
@@ -219,6 +223,8 @@ def facts(A):
         kern["arch"] = last(r"\bARCH=(gfx\w+)", led)
     f["bug"] = {"verdict": native or proposed or repro.get("collective_verdict"), "op": primary and primary["op"],
                 "geometry": primary and primary["geometry"], "kernel": kern, "reproduced_by": by}
+    if conv:
+        f["convergence"] = conv
     f["context"] = {
         "nan_kind": last(r"\bNAN_KIND=([\w-]+)", led),
         "nan_origin": last(r"\bNAN_ORIGIN=(\w+)", led),
@@ -234,6 +240,21 @@ def facts(A):
                                     r"correction|launches", l)][-4:] + model_ab_stock(A),
     }
     return f
+
+
+def convergence(led):
+    """A convergence investigation's results (step2-converge.md, step4-lockstep.md) from the ledger lines that
+    quote them -- {} for a NaN investigation."""
+    def g(rx):
+        return last(rx, led)
+    c = {"wave": g(r"\bCONVERGE_WAVE_RESULT=([A-Z_]+)"), "switch": g(r"\bCONVERGE_WAVE_RESULT=DIVERGE switch=([\w,]+)"),
+         "metric": g(r"\bCONVERGE_RESULT=DIVERGE metric=(\w+)"),
+         "locate": g(r"\bTELEMETRY_RESULT=((?:FIRST|CLASS|GLOBAL)\b[^\n]*?phase=\w+(?: kind=\w+)?(?: group=\S+)?)"),
+         "modcheck": g(r"\bMODCHECK_RESULT=(WRONG module=\S+ result=\S+)"),
+         "replay": [m.group(1) for l in led for m in [re.search(r"\bMODCHECK_REPLAY_RESULT=(\w+ worst=\S+)", l)] if m]}
+    if c["switch"] in ("-", "NONE_SINGLE"):
+        c["switch"] = None
+    return {k: v for k, v in c.items() if v} if any(c.values()) else {}
 
 
 def merge(new, old):

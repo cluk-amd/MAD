@@ -64,6 +64,19 @@ if [ -n "${ARMS:-}" ]; then
   keep=(); for l in "${ARMLINES[@]}"; do for a in $ARMS; do [ "${l%%|*}" = "$a" ] && keep+=("$l"); done; done
   ARMLINES=("${keep[@]}")
 fi
+# a switch an arm sets must not be pinned in CMD: a command-line `VAR=value cmd` wins over the arm's environment,
+# and every arm would run the user's value (2026-12-16: NVTE_USE_CAST_TRANSPOSE_TRITON=1 in CMD -> REF and the flip
+# arm ran the Triton path too, a meaningless NOISE_TOO_HIGH). Put the user's setting in the profile (EXTRA_ENV).
+for l in "${ARMLINES[@]}"; do
+  for w in ${l#*|}; do
+    v=${w%%=*}
+    if [[ " $CMD" =~ [[:space:]\;\&\|]$v= ]]; then
+      echo "DIFF_WAVE_RESULT=CMD_PINS_SWITCH switch=- dir=$OUT  ($v is set in CMD, so no arm can change it: move it to"\
+        "the profile -- nd profile ... EXTRA_ENV=\"$v=...\" -- or the run script's environment)"
+      exit 0
+    fi
+  done
+done
 if [ "${SEEDS:-0}" -ge 2 ] 2>/dev/null; then
   case $CMD in *ND_SEED*) ;; *) echo "WARNING: CMD does not use \$ND_SEED: the seed runs differ only by nondeterminism (no data-order noise)";; esac
   seeded=()
