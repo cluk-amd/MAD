@@ -430,6 +430,15 @@ def main():
         esc = any(lvl == "ESCALATE" for lvl, _ in found)
         print("ESCALATE=%s %s" % ("yes" if esc else "no", path))
         return 1 if esc else 0
+    # a card finished by hand without a redraft: the convergence path's bug.kernel from the root cause (merge's rule;
+    # 2026-12-17 a run shipped it empty and compared DIFFERENT on the bug)
+    lk = (card.get("root_cause", {}).get("location") or {}).get("kernel")
+    if card.get("bug") is not None and not card["bug"].get("kernel") and lk and lk != TODO:
+        card = merge(card, card)
+        with open(path, "w") as f:
+            json.dump(card, f, indent=1)
+            f.write("\n")
+        print("  filled bug.kernel from root_cause.location.kernel: %s" % lk)
     left = problems(card)
     for x in left:
         print("  " + x)

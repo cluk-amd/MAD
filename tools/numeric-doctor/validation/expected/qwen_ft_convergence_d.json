@@ -12,7 +12,7 @@
   "example smoke 2026-12-16 (run.sh, delta 0.5, seed 0, 600 steps, sbatch 187730 and 187774): hipblaslt last-50 loss 0.982 / grad norm 4.212, rocblas 0.897 / 3.875 (+9.5%; at delta 0.1 the gap was +1%)"
  ],
  "bug": {
-  "verdict": "KERNEL_BUG",
+  "verdict": "MODEL_WRONG_VALUE",
   "verdict_confirmed": true,
   "op": null,
   "geometry": null,
@@ -21,7 +21,7 @@
  },
  "convergence": {
   "wave": "DIVERGE",
-  "switch": "blas",
+  "switch": null,
   "metric": "loss",
   "locate": "CLASS group=model.layers.#.mlp.down_proj.weight phase=bwd",
   "modcheck": "WRONG module=model.layers.0.mlp.down_proj result=grad.weight"
@@ -69,5 +69,5 @@
   "nan_kind": null,
   "nan_origin": "model"
  },
- "notes": "Tool-level card (evidence[0], measured at delta 0.1; the example's 0.5 is the same path 5x stronger -- re-measure the seeds wave). convergence.switch=blas is expected (the mode is gated on hipBLASLt; at delta 0.1 the wave was NOISE_TOO_HIGH, no switch named). bug.verdict KERNEL_BUG is what the module check + replay say (a low-precision GEMM result wrong vs float64); the root cause is the script's dispatch mode, not hipBLASLt: a run that stops at hipBLASLt compares DIFFERENT on root_cause."
+ "notes": "Tool-level card (evidence[0], measured at delta 0.1; the example's 0.5 is the same path 5x stronger -- re-measure the seeds wave). convergence.switch=blas is expected (the mode is gated on hipBLASLt; at delta 0.1 the wave was NOISE_TOO_HIGH, no switch named). bug.verdict KERNEL_BUG is what the module check + replay say (a low-precision GEMM result wrong vs float64); the root cause is the script's dispatch mode, not hipBLASLt: a run that stops at hipBLASLt compares DIFFERENT on root_cause. convergence.switch open: the user's reference is the switch itself (TORCH_BLAS_PREFER_HIPBLASLT=0), so a wave with ARMS='A REF' names none. bug.verdict MODEL_WRONG_VALUE (blind run 2026-12-17): the biased GEMM path is the training script's own dispatch hook, not a library kernel."
 }

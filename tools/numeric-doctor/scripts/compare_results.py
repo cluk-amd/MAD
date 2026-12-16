@@ -33,8 +33,16 @@ def load(p):
 
 
 def norm(s):
-    """One spelling per thing: hex sites, VAR=VALUE / key=value with numeric values as numbers."""
+    """One spelling per thing: hex sites, VAR=VALUE / key=value with numeric values as numbers, a command-line
+    `--flag value` / `--flag=value` as `flag=value` (`-` and `_` one character: 2026-12-17, `--lr-schedule manual` on a
+    card and `lr_schedule=manual` in a run were the same setting)."""
     s = str(s).strip()
+    m = re.match(r"^--?([A-Za-z][\w-]*)(?:[ =]+(\S.*))?$", s)
+    if m:
+        s = "%s=%s" % (m.group(1), m.group(2) if m.group(2) is not None else "1")
+    m = re.match(r"^([a-z][\w-]*)=(.*)$", s)
+    if m and "-" in m.group(1):
+        s = "%s=%s" % (m.group(1).replace("-", "_"), m.group(2))
     m = re.match(r"^([^\s=@:]+\.\w+):(\S+)$", s)
     if m and "::" in m.group(2):
         # C++ `Class::function` and the card spelling `Class.function` are one function (2026-11-27:

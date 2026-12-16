@@ -21,7 +21,7 @@
  },
  "convergence": {
   "wave": "DIVERGE",
-  "switch": "blas",
+  "switch": null,
   "metric": "loss",
   "locate": "FIRST step=0 phase=bwd layers 10,12,14 Linear weights",
   "modcheck": null
@@ -68,5 +68,5 @@
   "nan_kind": null,
   "nan_origin": "model"
  },
- "notes": "Tool-level card (evidence[0]); replace from the first blind skill session. A run that stops at 'hipBLASLt is wrong' (switch blas, no look at the script's hook) has the switch right and root_cause DIFFERENT. The fix is to remove the hook (or draw a fresh ulp-sized pattern every step); --wgrad-dither-layers '' and TORCH_BLAS_PREFER_HIPBLASLT=0 are accepted workarounds (REFINED)."
+ "notes": "Tool-level card (evidence[0]); replace from the first blind skill session. A run that stops at 'hipBLASLt is wrong' (switch blas, no look at the script's hook) has the switch right and root_cause DIFFERENT. The fix is to remove the hook (or draw a fresh ulp-sized pattern every step); --wgrad-dither-layers '' and TORCH_BLAS_PREFER_HIPBLASLT=0 are accepted workarounds (REFINED). convergence.switch open: the user's reference is the switch itself (TORCH_BLAS_PREFER_HIPBLASLT=0), so a wave with ARMS='A REF' names none."
 }
