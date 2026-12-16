@@ -29,7 +29,7 @@ error up): then bwd, `grad_ratio=` on the line. A tensor is also judged against 
 median of its earlier events (>= 3), so a tensor that is noisy by nature does not flag late. Last line:
 
   TELEMETRY_RESULT=FIRST step=<t> phase=<fwd|bwd|optim> kind=<k> tensors=<n> layers=<i,j|-> top=<name> score=<x>
-  TELEMETRY_RESULT=CLASS step=<t> phase=<p> kind=<k> group=<model.layers.#.mlp.down_proj.weight> tensors=<n> ...
+  TELEMETRY_RESULT=CLASS step=<t> phase=<p> kind=<k> group=<model.layers.#.<sub>.<proj>.weight> tensors=<n> ...
       one tensor in EVERY layer (a peer group, layer index as #) moves far above the rest: the same op everywhere --
       a kernel wrong for one shape
   TELEMETRY_RESULT=GLOBAL step=<t> phase=<p> kind=<k> median=<rel> threshold=<thr> [first=<module>]
@@ -65,7 +65,7 @@ FLOOR = {"act": 0.06, "grad": 0.37, "param": 1.5e-3}
 LOCKSTEP_FLOOR = {"act": 0.03, "grad": 0.2, "param": 1.5e-4}
 # the same for an event's MEDIAN (the GLOBAL test: every tensor of a kind moves): 1.5 x the largest event median of
 # the clean pairs (4 free-running pairs over 50 steps; the lockstep pair, steps 1-3), 2026-12-16 -- a median is far
-# steadier than one tensor, so the per-tensor p99 above hid a 1.3x optimizer update (P3: median 1.1e-3 at step 40)
+# steadier than one tensor, so the per-tensor p99 above hid a planted fault (median 1.1e-3 at step 40)
 GLOBAL_FLOOR = {"act": 0.035, "grad": 0.23, "param": 5.7e-4}
 LOCKSTEP_GLOBAL_FLOOR = {"act": 0.013, "grad": 0.075, "param": 4e-5}
 IMPL_KEYS = ("foreach", "fused", "capturable", "differentiable")   # how the optimizer runs, not what it computes
@@ -77,10 +77,10 @@ H = 5.0       # x the median of the tensor's own earlier rel (>= 3 earlier event
 #               (2026-12-16 clean, seed 1: k_proj.bias -- its true gradient is 0, softmax ignores a per-row shift,
 #               so A and REF differ by pure rounding: rel 1.28 at step 7, 3.45 x the threshold without this term)
 GRAD_X = 1.5  # a weight first: its gradient at that step >= this x the gradients' median -> the cause is bwd
-#               (an optimizer fault leaves the gradients at ~1 x; the down_proj GEMM bias in lockstep: 1.96 x)
-# FLOOR / P / PERSIST chosen on that clean pair and a planted wgrad bias (layers 10, 12, 14) of the same run: every
+#               (an optimizer fault leaves the gradients at ~1 x; a planted GEMM bias in lockstep: 1.96 x)
+# FLOOR / P / PERSIST chosen on that clean pair and a planted wgrad bias (three layers) of the same run: every
 # floor in {grad .2, .37} x {act .05, .06} x {param 1e-3, 1.5e-3} with P = 5, PERSIST = 3 gives clean NONE_ABOVE
-# and planted FIRST step 0 bwd 10,12,14; PERSIST = 2 or P = 3 flag the clean pair late (steps 2-22: two correct
+# and planted FIRST step 0 bwd on those layers; PERSIST = 2 or P = 3 flag the clean pair late (steps 2-22: two correct
 # implementations drift apart step by step)
 LAYER = re.compile(r"(?:^|\.)(?:layers|layer|h|blocks|block)\.(\d+)\.")
 
@@ -243,7 +243,7 @@ def compare(a, a2, r, floor=None, x=X, m=M, pm=P, persist=PERSIST, h=H, gfloor=N
                 continue
             rest = _median([v for n, v in ar.items() if peer(n) != g and math.isfinite(v)])   # the others
             # a median over >= 4 tensors is steadier than one tensor: a quarter of the floor (2026-12-16 lockstep, a
-            # GEMM bias on down_proj's weight gradient: the group 6-7 x the rest, its median at 0.99 x the floor)
+            # GEMM bias on one weight gradient in every layer: the group 6-7 x the rest, its median at 0.99 x the floor)
             cthr = max(0.25 * floor.get(kind, 0.0), m * rest)
             if pmed[g] > cthr and (a2 is None or _median([a2r.get(n) or 0.0 for n in ar if peer(n) == g]) > cthr):
                 classes[g] = pmed[g]

@@ -61,7 +61,7 @@ freedom and loses to the default when the runs drift apart -- `curve_compare.py`
 | `DIVERGE switch=NONE_SINGLE` | real, but no single switch removes it | two switches together (`ARMS`), the fp32 extra, the `run_diff.py` suspects as arms; or a config / data bug -- re-read `run_diff.json` |
 | `DIVERGE switch=-` | real; no flip arms ran (`ARMS='A REF'`, an image reference) | the bisection: a wave with the catalogue's arms, in the bad image |
 | `SAME` | equivalence shown: over the last third of `<HORIZON>` the gap's 90% interval lies inside +-1% | report it: no convergence difference between these configurations at this horizon. A gap the user still sees later: a longer `<HORIZON>` |
-| `NOISE_TOO_HIGH` | neither: the seeds' spread hides a gap of 1% | the tensor level first -- *Locate*, then `step4-lockstep.md`: one step's numbers resolve a bias the curves cannot (2026-12-16: a GEMM bias `NOISE_TOO_HIGH` at 600 steps, `MODCHECK WRONG` ratio 60 in a 6-step lockstep). Then, for the curve itself: more seeds (`SEEDS=5`), a longer horizon, `PAIRED=1` on a noisy short run; the user's `first_gap` was clear but the wave's is not: the wave did not reproduce the user's setup (image, data, steps) -- check before spending more |
+| `NOISE_TOO_HIGH` | neither: the seeds' spread hides a gap of 1% | the tensor level first -- *Locate*, then `step4-lockstep.md`: one step's numbers resolve a bias the curves cannot (2026-12-16: a planted kernel bias `NOISE_TOO_HIGH` at 600 steps, `MODCHECK WRONG` ratio 60 in a 6-step lockstep). Then, for the curve itself: more seeds (`SEEDS=5`), a longer horizon, `PAIRED=1` on a noisy short run; the user's `first_gap` was clear but the wave's is not: the wave did not reproduce the user's setup (image, data, steps) -- check before spending more |
 | `NONFINITE` | a run went NaN | the NaN path: step 4 with this run's command (`step4-run.md`) -- a NaN is the better signal |
 | `NO_OUTPUTS` / `NO_OVERLAP` | the tap saw no step / the arms logged different steps | `CURVES=log` (+ `LOGRE`); the same logging interval in every arm |
 
@@ -102,9 +102,8 @@ rank (`TELEMETRY_RESULT[rank k]`), and each arm's own ranks are checked against 
 `TELEMETRY_DATA shared=<ranks>` (those ranks read the same batches: in a data-parallel group, duplicated data) and
 `TELEMETRY_REPLICAS=DIVERGE step=<t> tensor=<t> ranks=<r>` (replicated weights or gradients that should agree bit for
 bit do not: a collective, an RNG, data or ordering fault on those ranks; FSDP shards, `@shard`, are not compared
-across ranks). `COLLCHECK=1` adds the collective check (`step4-lockstep.md`). Validated 2026-12-16 (FSDP2, 8 ranks):
-duplicated shards -> `shared=0..7`; one rank's biased reduce-scatter -> `COLLCHECK_RESULT=WRONG ... ranks=3`; the same
-wrong gradient on every replica -> `FIRST ... embed_tokens.weight@shard` on all 8 ranks; a clean pair `NONE_ABOVE`.
+across ranks). `COLLCHECK=1` adds the collective check (`step4-lockstep.md`). Validated 2026-12-16 on planted faults in an
+FSDP2 run of 8 ranks (data, a collective, a gradient on every replica): each localised; a clean pair `NONE_ABOVE`.
 
 **Compare against the fixing arm** when REF changes many switches at once: `ARMS='A A2 flip_<s>'` and
 `telemetry_compare.py --a A/... --a2 A2/... --ref flip_<s>/telemetry.jsonl` by hand -- only that switch differs.
@@ -113,8 +112,8 @@ and pass `--floor kind=<p99>`. Limits: tensors under 256 elements (per rank) are
 before any clipping;
 modules inside a torch.compile'd region are seen at its boundary only (`TORCHDYNAMO_DISABLE=1` on all three arms
 when the switch is not compile). Validated 2026-12-16 (Qwen2.5-0.5B fine-tune, 50 steps, MI350X): 4 clean pairs
-`NONE_ABOVE`; a gradient bias planted in layers {10,12,14}, {3,20}, {7} and a weak one in {12} (invisible to the
-seeds wave) each `FIRST step=0 phase=bwd` with exactly the planted layers. Cost ~0.1 s a step on top of the run.
+`NONE_ABOVE`; gradient biases planted in several layer sets (and a weak one, invisible to the seeds wave) each
+`FIRST step=0 phase=bwd` with exactly the planted layers. Cost ~0.1 s a step on top of the run.
 
 ## Into the ladder
 

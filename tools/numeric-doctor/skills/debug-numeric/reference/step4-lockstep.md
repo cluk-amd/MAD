@@ -22,7 +22,7 @@ nd wait lockstep --max 240     # TELEMETRY_RESULT=..., MODCHECK_RESULT=... befor
   needs state built up (fp8 amax history, optimizer moments) shows only in a window where that state exists:
   `LOCKSTEP_FROM=<the step Locate named>`.
 * **`MODCHECK`**: the module(s) *Locate* named -- `FIRST top=model.layers.12.self_attn.o_proj.weight` ->
-  `'layers.12.self_attn.o_proj$'`; `CLASS group=model.layers.#.mlp.down_proj.weight` -> `'mlp.down_proj$'` (the first
+  `'layers.12.self_attn.o_proj$'`; `CLASS group=model.layers.#.<sub>.<proj>.weight` -> `'<sub>.<proj>$'` (the first
   `MODCHECK_MAX` matches, by name). The phase picks what to look at: `bwd` -> the `grad.*` / `grad_in*` results,
   `fwd` -> `out`. A whole block (`'layers.12$'`) works too, at more float64 cost.
 * **`OPTCHECK=1`**: the optimizer check -- each parameter's update against the same optimizer class run in float64
@@ -106,11 +106,8 @@ validated twice -- the replay `CLEAN`, and a seeds wave of A with the fix `SAME`
 grad.weight ratio 32.5` (out 10x); the reproducer replays `WRONG` (rel 1.56) with the Triton cast-transpose and
 `CLEAN` (rel 0.158, plain fp4 error) without it.
 
-**A planted bias** (Qwen2.5-0.5B fine-tune, `tests/converge`):
-
-A GEMM bias planted on one shape (down_proj's weight gradient, 0.1 x its rms, fixed signs, hipBLASLt only -- below
-the capture's per-call floor): the seeds wave `NOISE_TOO_HIGH` at 600 steps; free-running *Locate* `CLASS
-down_proj.weight phase=bwd`; lockstep `CLASS ... step=1 phase=bwd` and `MODCHECK_RESULT=WRONG
-model.layers.0.mlp.down_proj result=grad.weight rel=0.0999 ratio=60 consistency=0.999`; the replay `WRONG` rel 0.100
-with hipBLASLt, `CLEAN` with rocBLAS. The clean lockstep pair: `CLEAN`, telemetry `NONE_ABOVE`. Cost: a 6-step
-lockstep wave ~2 min with the model load.
+**A planted bias** (Qwen2.5-0.5B fine-tune, `tests/converge`): a GEMM bias planted on one shape, below the
+capture's per-call floor -- the seeds wave `NOISE_TOO_HIGH` at 600 steps; *Locate* and lockstep `CLASS` on the
+affected weights, `phase=bwd`; `MODCHECK_RESULT=WRONG` on that module's `grad.weight` (ratio 60, consistency 0.999);
+the replay `WRONG` with hipBLASLt, `CLEAN` with rocBLAS. The clean lockstep pair: `CLEAN`, `NONE_ABOVE`. Cost: a
+6-step lockstep wave ~2 min with the model load.
