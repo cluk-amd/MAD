@@ -4,8 +4,8 @@
 # LOCKSTEP (ND_DIFF_LOCKSTEP=save|load, ND_DIFF_LOCKSTEP_DIR=<dir> shared by the arms, ND_DIFF_LOCKSTEP_FROM=<S>
 # (1), ND_DIFF_LOCKSTEP_STEPS=<R> (3)): two configurations drift apart step by step, so their tensors are never
 # compared from the same state after the first step. In lockstep the reference arm (save) writes, after each
-# optimizer step t-1, the state the next step starts from -- every parameter, the optimizer's state, the CPU and
-# GPU random-number state -- to <dir>/state_<t>.pt for t in [S, S + R); the other arms (load) wait for that file
+# optimizer step t-1, the state the next step starts from -- every parameter, the optimizer's state (moments, step
+# counts; each arm keeps its own hyperparameters and implementation flags), the CPU and GPU random-number state -- to <dir>/state_<t>.pt for t in [S, S + R); the other arms (load) wait for that file
 # and load it at the same point. Every step of the window is then ONE step of each configuration from the same
 # weights, moments and random numbers, on the same batch (the arms share the seed): its telemetry differences are
 # one step's numerics, nothing accumulated. ~3 x the parameters' bytes per step on disk (fp32 Adam).
@@ -89,7 +89,13 @@ def sync(torch, opt, t, params):
     with torch.no_grad():
         for p, q in zip(params, st["params"]):
             p.copy_(q)
+    # the reference's moments and step counts, but THIS arm's settings: load_state_dict also replaces each group's
+    # hyperparameters and implementation flags with the saver's -- a for-loop reference made a foreach arm for-loop
+    # and its learning rate the reference's, hiding exactly the optimizer and schedule faults (2026-12-16)
+    own = [{k: v for k, v in g.items() if k != "params"} for g in opt.param_groups]
     opt.load_state_dict(st["opt"])
+    for g, o in zip(opt.param_groups, own):
+        g.update(o)
     torch.set_rng_state(st["rng_cpu"])
     if st["rng_cuda"] is not None and torch.cuda.is_available():
         torch.cuda.set_rng_state_all(st["rng_cuda"])

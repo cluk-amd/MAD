@@ -25,6 +25,10 @@ nd wait lockstep --max 240     # TELEMETRY_RESULT=..., MODCHECK_RESULT=... befor
   `'layers.12.self_attn.o_proj$'`; `CLASS group=model.layers.#.mlp.down_proj.weight` -> `'mlp.down_proj$'` (the first
   `MODCHECK_MAX` matches, by name). The phase picks what to look at: `bwd` -> the `grad.*` / `grad_in*` results,
   `fwd` -> `out`. A whole block (`'layers.12$'`) works too, at more float64 cost.
+* **`OPTCHECK=1`**: the optimizer check -- each parameter's update against the same optimizer class run in float64
+  as a for-loop from the same state (`module=optim:<param> result=update` in `modcheck.txt`): a wrong foreach /
+  fused optimizer. Turn it on when *Locate* says `phase=optim`, or the `optimizer` switch is the seeds wave's; each
+  arm keeps its own optimizer settings when it loads REF's state.
 * Telemetry in lockstep is judged on the window only, with lockstep floors (`telemetry_compare.py --lockstep`:
   one step's numerics -- ~10 x tighter than free-running).
 
@@ -35,7 +39,7 @@ nd wait lockstep --max 240     # TELEMETRY_RESULT=..., MODCHECK_RESULT=... befor
 | `MODCHECK_RESULT` | meaning | next |
 |---|---|---|
 | `WRONG module=<m> result=<r> rel=<e> ratio=<x> consistency=<c>` | from the same state, A's `<r>` (out, grad_in0 = the gradient it passes down, grad.weight / grad.bias) is `<x>` times further from float64 than REF's. `consistency` ~1: the error repeats every step (a kernel wrong the same way -- the stuff of a slow convergence gap); ~0: noisier, not biased | the reproducer, below; then step 6 |
-| `CLEAN results=<n>` | the checked modules compute alike in A and REF | the fault is elsewhere: another module (*Locate*'s next tensors, a parent block), or not in a module's arithmetic -- the optimizer (`phase=optim`: the `optimizer` switch), a collective, the data |
+| `CLEAN results=<n>` | the checked modules (and, with `OPTCHECK=1`, the optimizer) compute alike in A and REF | not a kernel in what was checked: `step7-case-convergence.md` routes it (a formula, a schedule / config -- `TELEMETRY_HPARAM` --, the loop, the data) |
 | `NO_OVERLAP` | the arms checked different modules | the same `MODCHECK` on every arm (diff_wave does it) |
 
 **TransformerEngine modules** refuse float64: they are recomputed in float32 (`ref` on each record), with TE's

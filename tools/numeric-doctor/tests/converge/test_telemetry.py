@@ -166,6 +166,21 @@ check("the same tensor off in every layer -> CLASS step 0 bwd, its group",
       line.startswith("TELEMETRY_RESULT=CLASS step=0 phase=bwd kind=grad group=model.layers.#.mlp.up_proj.weight "
                       "tensors=16"), line)
 
+def with_hp(path, lr_of):
+    """Append hparam records (lr per step) to a synthetic telemetry file."""
+    with open(path, "a") as f:
+        for t in range(STEPS):
+            f.write(json.dumps({"step": t, "kind": "hparam", "h": {"g0.lr": lr_of(t), "g0.eps": 1e-8}}) + "\n")
+    return path
+
+
+line, out = result("--a", with_hp(run("hpA", 1), lambda t: 1e-4 * (t + 1)), "--a2", with_hp(run("hpA2", 2), lambda t: 1e-4 * (t + 1)),
+                   "--ref", with_hp(run("hpR", 3), lambda t: 1e-4 * min(t + 1, 2)))
+check("a schedule that differs from step 2 -> TELEMETRY_HPARAM step=2 g0.lr, hparam_step on the result line",
+      "TELEMETRY_HPARAM step=2 g0.lr:A=0.0003" in out and "hparam_step=2" in line, out[-400:])
+line, out = result("--a", with_hp(run("hqA", 1), lambda t: 1e-4), "--ref", with_hp(run("hqR", 3), lambda t: 1e-4))
+check("equal hyperparameters -> no TELEMETRY_HPARAM line", "TELEMETRY_HPARAM" not in out, out[-300:])
+
 _, out = result("--calibrate", "--a", run("calA", 1), "--ref", run("calR", 3))
 check("--calibrate: one line per kind", out.count("TELEMETRY_CALIBRATE kind=") == 3, out)
 

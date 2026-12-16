@@ -14,6 +14,7 @@
 #                                                            parameters, summed over the step's calls (micro-batches)
 #   {"step": t, "kind": "grad",  "v": {param: [...]}}         each parameter's gradient, before optimizer.step
 #   {"step": t, "kind": "param", "v": {param: [...]}}         each parameter, after optimizer.step
+#   {"step": t, "kind": "hparam", "h": {"g<i>.<key>": value}}   each param group's hyperparameters for the step
 # s_k = <x_sub, r_k>: x_sub = x at a fixed stride (<= 1M elements; l2_sub its norm), r_k K = ND_DIFF_TELEMETRY_K
 # (4) fixed random-sign vectors seeded from the tensor's name and shape -- the same in every run, so
 # sqrt(mean_k (s_k(A) - s_k(B))^2) / l2_sub estimates ||x_A - x_B|| / ||x|| between two runs without keeping a
@@ -197,6 +198,7 @@ def _pre(opt, args, kwargs):
     if _T["names"] is None:
         _discover(torch, opt)
     _guard(nd_lockstep.opt_pre, torch, opt, _T["step"], _T["names"])
+    _guard(_hparams, opt)
     if not _on():
         _T["acc"] = {}
         _guard(nd_lockstep.check, torch, _T["step"], os.environ["ND_DIFF_OUT"])
@@ -215,6 +217,27 @@ def _pre(opt, args, kwargs):
                     g[n] = _summ(torch, n, p.grad)
         _write(torch, "grad", g)
     _guard(nd_lockstep.check, torch, _T["step"], os.environ["ND_DIFF_OUT"])
+
+
+def _hparams(opt):
+    """The hyperparameters this step uses, per param group (lr after the scheduler, betas, eps, weight decay, ...):
+    a schedule or a config that differs between two runs shows here before any tensor does."""
+    h = {}
+    for gi, grp in enumerate(opt.param_groups):
+        for k, v in grp.items():
+            if k == "params":
+                continue
+            if hasattr(v, "item") and getattr(v, "numel", lambda: 2)() == 1:
+                v = v.item()
+            if isinstance(v, (tuple, list)) and all(isinstance(x, (int, float)) for x in v):
+                v = list(v)
+            if isinstance(v, (int, float, bool, list)) or v is None:
+                h["g%d.%s" % (gi, k)] = v
+    if _T["file"] is None:
+        os.makedirs(os.environ["ND_DIFF_OUT"], exist_ok=True)
+        _T["file"] = open(os.path.join(os.environ["ND_DIFF_OUT"], "telemetry.jsonl"), "a")
+    _T["file"].write(json.dumps({"step": _T["step"], "kind": "hparam", "h": h}) + "\n")
+    _T["file"].flush()
 
 
 def _post(opt, args, kwargs):

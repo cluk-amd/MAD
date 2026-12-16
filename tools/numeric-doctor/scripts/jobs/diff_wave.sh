@@ -30,7 +30,7 @@
 # short horizon. scripts/telemetry_compare.py names the first tensor and phase that leave REF: a
 # `TELEMETRY_RESULT=FIRST|GLOBAL|NONE_ABOVE ...` line before the last line.
 #
-# Lockstep (LOCKSTEP=1 [LOCKSTEP_FROM=1 LOCKSTEP_STEPS=3] [MODCHECK=<regex> MODCHECK_MAX=2], with TELEMETRY and
+# Lockstep (LOCKSTEP=1 [LOCKSTEP_FROM=1 LOCKSTEP_STEPS=3] [MODCHECK=<regex> MODCHECK_MAX=2] [OPTCHECK=1], with TELEMETRY and
 # ARMS='A A2 REF', step4-lockstep.md): REF saves the state each window step starts from, A and A2 load it --
 # telemetry judged on the window only; MODCHECK: the matching modules' calls recomputed in float64
 # (scripts/diff_tap/nd_lockstep.py), A vs REF by scripts/modcheck_compare.py (`MODCHECK_RESULT=` line), each
@@ -107,6 +107,7 @@ run_arm() { # run_arm <line> <gpu list>
            --env "ND_DIFF_LOCKSTEP_DIR=$(rt_path "$OUT/lockstep")"
            --env "ND_DIFF_LOCKSTEP_FROM=${LOCKSTEP_FROM:-1}" --env "ND_DIFF_LOCKSTEP_STEPS=${LOCKSTEP_STEPS:-3}")
     [ -n "${MODCHECK:-}" ] && envs+=(--env "ND_DIFF_MODCHECK=$MODCHECK" --env "ND_DIFF_MODCHECK_MAX=${MODCHECK_MAX:-2}")
+    [ "${OPTCHECK:-0}" = 1 ] && envs+=(--env ND_DIFF_OPTCHECK=1)
   fi
   if [ -n "${MODULES:-}" ]; then
     envs+=(--env "ND_DIFF_MODULES=$MODULES")
@@ -190,7 +191,7 @@ if [ -n "${TELEMETRY:-}" ] && [ -s "$OUT/A/telemetry.jsonl" ] && [ -s "$OUT/REF/
   [ "${LOCKSTEP:-0}" = 1 ] && targs+=(--lockstep --steps "${LOCKSTEP_FROM:-1}-$(( ${LOCKSTEP_FROM:-1} + ${LOCKSTEP_STEPS:-3} - 1 ))")
   "$PY" "$ND_REPO_HOST/scripts/telemetry_compare.py" "${targs[@]}" | tee "$OUT/telemetry.txt"
 fi
-if [ -s "$OUT/A/modcheck.jsonl" ] && [ -s "$OUT/REF/modcheck.jsonl" ]; then
+if [ -s "$OUT/A/modcheck.jsonl" ] && [ -s "$OUT/REF/modcheck.jsonl" ]; then   # module check and optimizer check
   "$PY" "$ND_REPO_HOST/scripts/modcheck_compare.py" --a "$OUT/A/modcheck.jsonl" --ref "$OUT/REF/modcheck.jsonl" \
     | tee "$OUT/modcheck.txt"
 fi

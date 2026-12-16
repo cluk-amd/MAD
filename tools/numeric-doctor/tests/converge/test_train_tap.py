@@ -96,11 +96,13 @@ def main():
         runs[tag] = os.path.join(d, "telemetry.jsonl")
         check("%s: trains with telemetry on" % tag, "CHILD_DONE" in o and os.path.isfile(runs[tag]), o)
     recs = [json.loads(ln) for ln in open(runs["REF"])]
-    kinds = [(r["step"], r["kind"]) for r in recs]
+    kinds = [(r["step"], r["kind"]) for r in recs if r["kind"] != "hparam"]
+    check("telemetry: an hparam record (the optimizer's settings) per step", sum(r["kind"] == "hparam" for r in recs) == 5)
     check("telemetry: act, grad, param for each of 5 steps, step 0's activations included",
           kinds == [(t, k) for t in range(5) for k in ("act", "grad", "param")], kinds[:6])
-    check("telemetry: named parameters and modules", "layers.1.fc.weight" in recs[1]["v"] and
-          "layers.1.fc" in recs[0]["v"] and len(recs[1]["v"]["layers.1.fc.weight"]) == 6, list(recs[0]["v"])[:6])
+    tr = [r for r in recs if r["kind"] != "hparam"]
+    check("telemetry: named parameters and modules", "layers.1.fc.weight" in tr[1]["v"] and
+          "layers.1.fc" in tr[0]["v"] and len(tr[1]["v"]["layers.1.fc.weight"]) == 6, list(tr[0]["v"])[:6])
 
     def compare(*args):
         r = subprocess.run([sys.executable, os.path.join(SCRIPTS, "telemetry_compare.py")] + list(args),

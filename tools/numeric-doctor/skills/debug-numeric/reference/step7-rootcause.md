@@ -116,6 +116,8 @@ from the others. Read the case files whose condition holds:
   to one `tl.*` op, `step5n-compiled.md` C2, or an `inductor.*` / `triton.*` op capsule captured directly):
   `step7-case-compiled.md`.
 * **Model / numerics NaN** (`<NAN_ORIGIN>` = `model`): `step7-case-model.md`.
+* **A convergence gap** (`step1-converge.md`: no NaN; the evidence is the seeds wave, *Locate* and lockstep's
+  module / optimizer checks): `step7-case-convergence.md` -- it routes a WRONG module to the kernel cases above.
 
 Then, per hypothesis (a `system` NaN), e.g.:
 

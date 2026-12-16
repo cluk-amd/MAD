@@ -32,7 +32,13 @@ median of its earlier events (>= 3), so a tensor that is noisy by nature does no
   TELEMETRY_RESULT=CLASS step=<t> phase=<p> kind=<k> group=<model.layers.#.mlp.down_proj.weight> tensors=<n> ...
       one tensor in EVERY layer (a peer group, layer index as #) moves far above the rest: the same op everywhere --
       a kernel wrong for one shape
-  TELEMETRY_RESULT=GLOBAL step=<t> phase=<p> kind=<k> median=<rel> threshold=<thr>   (everything moves at once)
+  TELEMETRY_RESULT=GLOBAL step=<t> phase=<p> kind=<k> median=<rel> threshold=<thr> [first=<module>]
+      everything of a kind moves at once (the median above GLOBAL_FLOOR); an act event names the first module, in
+      the forward's call order, that is already off. Free-running, the phase of a slow fault is a hint: a drift in
+      the weights moves the next steps' activations and gradients too -- lockstep (step4-lockstep.md) decides
+  TELEMETRY_HPARAM step=<t> g<i>.<key>:A=..,REF=..   the optimizer's hyperparameters (lr after the scheduler, betas,
+      eps, weight decay) differ between the arms from step t: a schedule or a config (implementation flags --
+      foreach, fused -- are not compared)
   TELEMETRY_RESULT=NONE_ABOVE events=<n>     no tensor leaves the noise: the bug is below the floors, or later
   TELEMETRY_RESULT=NO_OVERLAP               the runs share no logged event
 
@@ -57,6 +63,12 @@ FLOOR = {"act": 0.06, "grad": 0.37, "param": 1.5e-3}
 # the same in lockstep (every step from the same state: one step's numerics, nothing accumulated) -- p99 of a clean
 # lockstep pair, same model and arms, steps 1-3, 2026-12-16
 LOCKSTEP_FLOOR = {"act": 0.03, "grad": 0.2, "param": 1.5e-4}
+# the same for an event's MEDIAN (the GLOBAL test: every tensor of a kind moves): 1.5 x the largest event median of
+# the clean pairs (4 free-running pairs over 50 steps; the lockstep pair, steps 1-3), 2026-12-16 -- a median is far
+# steadier than one tensor, so the per-tensor p99 above hid a 1.3x optimizer update (P3: median 1.1e-3 at step 40)
+GLOBAL_FLOOR = {"act": 0.035, "grad": 0.23, "param": 5.7e-4}
+LOCKSTEP_GLOBAL_FLOOR = {"act": 0.013, "grad": 0.075, "param": 4e-5}
+IMPL_KEYS = ("foreach", "fused", "capturable", "differentiable")   # how the optimizer runs, not what it computes
 X = 5.0       # x the run-to-run noise (A vs A2)
 M = 5.0       # x the event's median over the kind: an outlier tensor
 P = 5.0       # x the median of its peers (the same parameter / module in the other layers, >= 4 of them)
@@ -73,16 +85,37 @@ GRAD_X = 1.5  # a weight first: its gradient at that step >= this x the gradient
 LAYER = re.compile(r"(?:^|\.)(?:layers|layer|h|blocks|block)\.(\d+)\.")
 
 
+HP = {}       # path -> {step: {"g<i>.<key>": value}}: the optimizer's hyperparameters per step (kind hparam)
+
+
 def load(path):
-    ev = {}
+    ev, hp = {}, {}
     with open(path) as f:
         for line in f:
             line = line.strip()
             if not line:
                 continue
             r = json.loads(line)
+            if r["kind"] == "hparam":
+                hp[r["step"]] = r["h"]
+                continue
             ev[(r["step"], r["kind"])] = r["v"]
+    HP[id(ev)] = hp
     return ev
+
+
+def hparam_diff(a, a2, r):
+    """The first step whose hyperparameters differ between A and REF while A and A2 agree: (step, {key: (A, REF)})."""
+    ha, hr = HP.get(id(a), {}), HP.get(id(r), {})
+    h2 = HP.get(id(a2), {}) if a2 is not None else None
+    for t in sorted(set(ha) & set(hr)):
+        d = {k: (ha[t].get(k), hr[t].get(k)) for k in set(ha[t]) | set(hr[t])
+             if ha[t].get(k) != hr[t].get(k) and k.split(".", 1)[-1] not in IMPL_KEYS}
+        if h2 is not None and t in h2:
+            d = {k: v for k, v in d.items() if h2[t].get(k) == ha[t].get(k)}
+        if d:
+            return t, d
+    return None
 
 
 def rel(x, y):
@@ -117,8 +150,9 @@ def peer(name):
     return PEER.sub(r"\1#.", "." + name + ".")
 
 
-def compare(a, a2, r, floor=None, x=X, m=M, pm=P, persist=PERSIST, h=H):
+def compare(a, a2, r, floor=None, x=X, m=M, pm=P, persist=PERSIST, h=H, gfloor=None):
     floor = dict(FLOOR, **(floor or {}))
+    gfloor = dict(GLOBAL_FLOOR, **(gfloor or {}))
     hist = {}                                   # (kind, name) -> its earlier rel(A, REF)
     evs = events(a, r) if a2 is None else events(a, a2, r)
     rows = []                                   # per event: (event, {name: (score, rel_ar, thr)}, kind-level)
@@ -146,7 +180,7 @@ def compare(a, a2, r, floor=None, x=X, m=M, pm=P, persist=PERSIST, h=H):
             if v > thr and (a2 is None or (a2r.get(n) or 0.0) > thr):
                 flagged[n] = (v / thr if thr > 0 else float("inf"), v, thr)
         noise = _median([v for v in aa.values() if v is not None]) if aa else 0.0
-        kthr = max(floor.get(kind, 0.0), x * noise)
+        kthr = max(gfloor.get(kind, 0.0), x * noise)
         # a whole peer group far above the rest: the same op in every layer -- a kernel wrong for one shape, which
         # the peer term hides (every peer is off alike)
         classes = {}
@@ -184,8 +218,16 @@ def compare(a, a2, r, floor=None, x=X, m=M, pm=P, persist=PERSIST, h=H):
             _phase_fix(res, rows, e, members)
             return res
         if kl["global"] and full and all(rows[k][2]["global"] for k in js):
-            return {"result": "GLOBAL", "step": e[0], "kind": e[1], "phase": PHASE[e[1]], "median": kl["median"],
-                    "threshold": kl["threshold"], "events": len(rows)}
+            res = {"result": "GLOBAL", "step": e[0], "kind": e[1], "phase": PHASE[e[1]], "median": kl["median"],
+                   "threshold": kl["threshold"], "events": len(rows)}
+            if e[1] == "act":
+                # the forward runs in order and the records keep it (first call first): the first module whose
+                # output is off already is where the forward starts to differ (2026-12-16 P5, a wrong RMSNorm formula:
+                # GLOBAL fwd -> model.layers.0.input_layernorm)
+                first = next((n for n in a[e] if (kl["rel"].get(n) or 0.0) > kl["threshold"]), None)
+                if first:
+                    res["first_in_order"] = first
+            return res
     return {"result": "NONE_ABOVE" if rows else "NO_OVERLAP", "events": len(rows)}
 
 
@@ -241,7 +283,10 @@ def main(argv=None):
     a, r = load(args.a), load(args.ref)
     if args.steps:
         lo, _, hi = args.steps.partition("-")
-        keep = lambda ev: {k: v for k, v in ev.items() if int(lo) <= k[0] <= int(hi or lo)}  # noqa: E731
+        def keep(ev):
+            new = {k: v for k, v in ev.items() if int(lo) <= k[0] <= int(hi or lo)}
+            HP[id(new)] = {t: h for t, h in HP.get(id(ev), {}).items() if int(lo) <= t <= int(hi or lo)}
+            return new
         a, r = keep(a), keep(r)
     if args.calibrate:
         calibrate(a, r)
@@ -250,8 +295,9 @@ def main(argv=None):
     if a2 is not None and args.steps:
         a2 = keep(a2)
     fl = dict(LOCKSTEP_FLOOR) if args.lockstep else {}
+    gfl = dict(LOCKSTEP_GLOBAL_FLOOR) if args.lockstep else {}
     fl.update({k: float(v) for k, _, v in (s.partition("=") for s in args.floor)})
-    res = compare(a, a2, r, fl, args.x, args.m, args.p, args.persist)
+    res = compare(a, a2, r, fl, args.x, args.m, args.p, args.persist, gfloor=gfl)
     if res["result"] == "FIRST":
         top = sorted(res["flagged"].items(), key=lambda kv: -kv[1][0])
         for n, (sc, v, thr) in top[:args.top]:
@@ -270,8 +316,17 @@ def main(argv=None):
     elif res["result"] == "GLOBAL":
         line = "GLOBAL step=%d phase=%s kind=%s median=%.3g threshold=%.3g" % (
             res["step"], res["phase"], res["kind"], res["median"], res["threshold"])
+        if res.get("first_in_order"):
+            line += " first=%s" % res["first_in_order"]
     else:
         line = "%s events=%d" % (res["result"], res["events"])
+    hd = hparam_diff(a, a2, r)
+    if hd:
+        t, d = hd
+        res["hparam"] = {"step": t, "diff": {k: list(v) for k, v in d.items()}}
+        print("TELEMETRY_HPARAM step=%d %s  (the optimizer's settings differ between the arms: a schedule or a config, "
+              "not a kernel)" % (t, " ".join("%s:A=%s,REF=%s" % (k, v[0], v[1]) for k, v in sorted(d.items())[:6])))
+        line += " hparam_step=%d" % t
     if args.json:
         with open(args.json, "w") as f:
             json.dump(res, f, indent=1)
