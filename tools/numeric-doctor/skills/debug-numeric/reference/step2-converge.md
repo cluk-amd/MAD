@@ -18,7 +18,16 @@ scripts/configs.py list`; `ONLY` / `DROP` / `EXTRA=fp32`, `SETS='VAR=VALUE'`), e
 with `ND_SEED=<i>`; no A2 (the seeds are the noise). **`<REFERENCE>` decides REF:** `none` -- the catalogue's
 reference (every switch on its safe side); `config:` -- REF is A with the good configuration's flags
 (`ARMS='A REF' SETS=...`); each `run_diff.py` suspect (`step1-converge.md`) is one more arm (a `SETS` value, or
-two waves when it is a script argument). `image:` -- REF runs in the good image: a second wave with `ND_ENV=<good
+two waves when it is a script argument).
+
+**The training switches** are extras, never in the default arms -- each is inert where the run does not use its
+component and would cost k runs for nothing. Add them by what the run uses (the `run_diff.py` manifest, the
+script): `EXTRA=train` is all of them, or name them -- `optimizer` (fused / foreach -> for-loop: any training
+run), `deterministic`, `te_fp8` / `te_triton` (TransformerEngine installed and used: fp8 / MX recipes, ROCm's
+Triton cast-transpose), `fa_bwd_asm` (Dao flash-attention's CK backend), `nccl_proto` (world size > 1), and
+`fp32` (autocast off: a precision question; weights stored in bf16 stay bf16).
+
+`image:` -- REF runs in the good image: a second wave with `ND_ENV=<good
 env.sh> ARMS=A` and the two waves' runs compared by hand:
 
 ```bash
@@ -50,15 +59,51 @@ optimizer term); `growing=no` = an offset from early on (a config difference, a 
 (A converges *lower* than REF) is still a difference: a training loss below the reference can be a leak (a
 duplicated batch, a mask), report it the same way.
 
+## Locate: the first tensor that leaves the reference
+
+After a `DIVERGE`: which tensor, in which phase of the step, computes differently first. One wave, one seed (the
+same batches in every arm), a short horizon -- a fault in a kernel shows from the first steps, while two correct
+implementations drift apart step by step and only blur it later:
+
+```bash
+CMD='<the model for 20-50 steps, a fixed seed>' TELEMETRY=1 ARMS='A A2 REF' \
+  ND_ENV=<ENV> scripts/nd submit --name locate --gpus 8 --exclusive --step step2 -- diff_wave.sh
+nd wait locate --max 240     # TELEMETRY_RESULT=... before the last line; <dir>/telemetry.txt, telemetry.json
+```
+
+The tap (`scripts/diff_tap/nd_train_tap.py`, no model edit) records per optimizer step every module's output,
+every parameter's gradient and every parameter after the step -- its norm and 4 random-sign projections, so two
+runs' relative difference is estimated without a copy of the model; `scripts/telemetry_compare.py` judges each
+tensor against a calibrated floor, the run-to-run noise (A vs A2), the other tensors, the same tensor in the other
+layers and its own earlier steps (the rules: its docstring).
+
+| `TELEMETRY_RESULT` | meaning | next |
+|---|---|---|
+| `FIRST step=<t> phase=bwd kind=grad layers=<i,..> top=<p>` | these parameters' gradients differ first, with the forward still the same: a backward kernel (wgrad / dgrad GEMM, attention backward, a fused norm backward) of those layers | the capture (*Into the ladder*) on those layers' backward ops, armed at step t |
+| `FIRST ... phase=fwd kind=act top=<module>` | that module's output differs with the same weights: a forward kernel | the capture on that module's forward ops |
+| `FIRST ... phase=optim kind=param` | same gradients, different update: the optimizer (fused vs for-loop, eps, a master-weight cast) -- `grad_ratio=` on the line and phase `bwd` instead: the gradients were already off, under their floor, and Adam scaled the error up | the `optimizer` arm, then *Into the ladder* |
+| `GLOBAL step=<t> phase=<p> kind=<k>` | every tensor of that kind moves at once: a global setting (precision, a library everywhere, the optimizer on all parameters) | the switch the seeds wave named is the answer; report it |
+| `NONE_ABOVE` | no tensor leaves the noise within the horizon | the fault needs state (fp8 amax history, optimizer moments): a longer horizon, or `TELEMETRY=<N>` with a later start; or it is in data / config, not a kernel |
+
+**Compare against the fixing arm** when REF changes many switches at once: `ARMS='A A2 flip_<s>'` and
+`telemetry_compare.py --a A/... --a2 A2/... --ref flip_<s>/telemetry.jsonl` by hand -- only that switch differs.
+A marginal verdict (score near 1): calibrate on a clean pair of this model (`telemetry_compare.py --calibrate`)
+and pass `--floor kind=<p99>`. Limits: rank 0 only; plain-tensor parameters (FSDP / DTensor shards: not yet);
+modules inside a torch.compile'd region are seen at its boundary only (`TORCHDYNAMO_DISABLE=1` on all three arms
+when the switch is not compile). Validated 2026-12-16 (Qwen2.5-0.5B fine-tune, 50 steps, MI350X): 4 clean pairs
+`NONE_ABOVE`; a gradient bias planted in layers {10,12,14}, {3,20}, {7} and a weak one in {12} (invisible to the
+seeds wave) each `FIRST step=0 phase=bwd` with exactly the planted layers. Cost ~0.1 s a step on top of the run.
+
 ## Into the ladder
 
-The tensor-level steps that turn the curve into one wrong op (per-layer telemetry, the one-step lockstep
-comparison: `docs/design-convergence-debug.md` C4-C5) are not in this version. Until they are:
+The one-step lockstep comparison that turns the located tensor into one wrong op (`docs/design-convergence-debug.md`
+C5) is not in this version. Until it is:
 
 * **The switch names a kernel or library path** (attention backend, BLAS, TF32, an aiter / TE / Triton kernel):
   step 4 with `step4-explode.md`'s value checks narrowed to that component -- `NAN_CAPTURE_TWIN_EVERY` /
   `NAN_CAPTURE_VERIFY_EVERY` / `NAN_CAPTURE_RERUN_EVERY` with `NAN_CAPTURE_OP_CLASSES` / `NAN_CAPTURE_TWIN_OPS`
-  for it, armed from the window before `at` (`NAN_CAPTURE_ARM_AFTER_STEPS`); `<NAN_SIGNAL>` = the capture's own
+  for it -- narrowed further to the layers and phase *Locate* named --, armed from the step it named (else the
+  window before `at`; `NAN_CAPTURE_ARM_AFTER_STEPS`); `<NAN_SIGNAL>` = the capture's own
   `WRONG VALUE` hit. A hit: steps 5-9 as usual. No hit: the error is below the checks' per-call floors (a small
   bias): report the switch as the workaround and `NO_ROOT_CAUSE` with the wave's evidence.
 * **The switch is a configuration** (a flag `run_diff.py` found, an optimizer choice, overlap / defer, the

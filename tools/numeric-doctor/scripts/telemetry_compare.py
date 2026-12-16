@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""Which tensor leaves the reference first, and in which phase of the step? (debug-numeric convergence mode)
+
+    python3 scripts/telemetry_compare.py --a A/telemetry.jsonl --a2 A2/telemetry.jsonl --ref REF/telemetry.jsonl \
+        [--json telemetry.json] [--top 10]
+    python3 scripts/telemetry_compare.py --calibrate --a X/telemetry.jsonl --ref Y/telemetry.jsonl   # clean runs
+
+Input: the diff tap's per-tensor telemetry (ND_DIFF_TELEMETRY, scripts/diff_tap/nd_train_tap.py) of runs with
+the SAME seed and data: A (the user's configuration), A2 (A again: the run-to-run noise) and REF. Per tensor
+and logged event -- act (a module's output, forward), grad (a parameter's gradient, backward), param (a parameter
+after optimizer.step) -- the relative L2 difference of two runs is estimated from the random-sign projections:
+rel = sqrt(mean_k (s_k(A) - s_k(B))^2) / ||x||.
+
+A tensor is flagged at an event when rel(A, REF) exceeds
+    max(FLOOR[kind], X x rel(A, A2), M x the median rel(A, REF) over that event's tensors of the kind,
+        P x the median over its peers)
+and rel(A2, REF) does too (REF is the odd one out), and at its next PERSIST - 1 events of that kind; and above
+P x the median of its peers -- the same parameter in the other layers (layer index stripped), when there are
+>= 4 (no peers -- embedding, lm_head, final norm -- the kind margin doubles). The median terms find a few
+tensors that differ far more than the rest -- a fault in some layers; a fault everywhere
+raises the median itself, which the kind-level test catches: median rel(A, REF) > max(FLOOR, X x median rel(A,
+A2)) on two events in a row = GLOBAL.
+
+The events are judged in the order they happen -- step t's act, grad, param, then step t+1 -- so the first
+event that deviates names the phase: act -> fwd (the forward computes differently with the same weights), grad ->
+bwd (same forward, different gradients), param -> optim (same gradients, different update) -- unless those
+weights' gradients at that step are >= GRAD_X x the gradients' median (below the grad floor, but Adam scales an
+error up): then bwd, `grad_ratio=` on the line. A tensor is also judged against its own past: above H x the
+median of its earlier events (>= 3), so a tensor that is noisy by nature does not flag late. Last line:
+
+  TELEMETRY_RESULT=FIRST step=<t> phase=<fwd|bwd|optim> kind=<k> tensors=<n> layers=<i,j|-> top=<name> score=<x>
+  TELEMETRY_RESULT=GLOBAL step=<t> phase=<p> kind=<k> median=<rel> threshold=<thr>   (everything moves at once)
+  TELEMETRY_RESULT=NONE_ABOVE events=<n>     no tensor leaves the noise: the bug is below the floors, or later
+  TELEMETRY_RESULT=NO_OVERLAP               the runs share no logged event
+
+`TELEMETRY_TOP` lines list the flagged tensors at the first event, by score. `layers` = the `layers.<i>` /
+`h.<i>` / `blocks.<i>` indices among them. --calibrate: per kind, the distribution of rel(X, Y) over tensors and
+events (median, p90, max) -- set FLOOR above a clean pair's p90.
+
+No torch: runs on the login node.
+"""
+import argparse
+import json
+import math
+import re
+import sys
+
+ORDER = {"act": 0, "grad": 1, "param": 2}
+PHASE = {"act": "fwd", "grad": "bwd", "param": "optim"}
+# rel(A, REF) two correct implementations may show on one tensor: the p99 of a clean pair (Qwen2.5-0.5B fine-tune,
+# bf16 autocast, A = hipBLASLt / flash SDPA vs the catalogue's REF, 50 steps, MI350X, 2026-12-16). One model:
+# re-calibrate on a clean pair of the user's (--calibrate) when the verdict is marginal.
+FLOOR = {"act": 0.06, "grad": 0.37, "param": 1.5e-3}
+X = 5.0       # x the run-to-run noise (A vs A2)
+M = 5.0       # x the event's median over the kind: an outlier tensor
+P = 5.0       # x the median of its peers (the same parameter / module in the other layers, >= 4 of them)
+PERSIST = 3   # consecutive events of its kind a tensor must stay flagged
+H = 5.0       # x the median of the tensor's own earlier rel (>= 3 earlier events): a tensor noisy by nature
+#               (2026-12-16 clean, seed 1: k_proj.bias -- its true gradient is 0, softmax ignores a per-row shift,
+#               so A and REF differ by pure rounding: rel 1.28 at step 7, 3.45 x the threshold without this term)
+GRAD_X = 2.0  # a weight first: its gradient at that step >= this x the gradients' median -> the cause is bwd
+# FLOOR / P / PERSIST chosen on that clean pair and a planted wgrad bias (layers 10, 12, 14) of the same run: every
+# floor in {grad .2, .37} x {act .05, .06} x {param 1e-3, 1.5e-3} with P = 5, PERSIST = 3 gives clean NONE_ABOVE
+# and planted FIRST step 0 bwd 10,12,14; PERSIST = 2 or P = 3 flag the clean pair late (steps 2-22: two correct
+# implementations drift apart step by step)
+LAYER = re.compile(r"(?:^|\.)(?:layers|layer|h|blocks|block)\.(\d+)\.")
+
+
+def load(path):
+    ev = {}
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            r = json.loads(line)
+            ev[(r["step"], r["kind"])] = r["v"]
+    return ev
+
+
+def rel(x, y):
+    """Relative L2 difference of one tensor in two runs, from [l2, l2_sub, s1..sK]."""
+    k = len(x) - 2
+    if k <= 0 or len(y) != len(x):
+        return None
+    d = math.sqrt(sum((a - b) ** 2 for a, b in zip(x[2:], y[2:])) / k)
+    den = max(abs(x[1]), abs(y[1]), 1e-30)
+    if not all(math.isfinite(v) for v in x + y):
+        return float("inf")
+    return d / den
+
+
+def _median(v):
+    v = sorted(v)
+    return v[len(v) // 2] if v else 0.0
+
+
+def events(*runs):
+    keys = set(runs[0])
+    for r in runs[1:]:
+        keys &= set(r)
+    return sorted(keys, key=lambda e: (e[0], ORDER.get(e[1], 9)))
+
+
+def peer(name):
+    return LAYER.sub(".#.", "." + name + ".")
+
+
+def compare(a, a2, r, floor=None, x=X, m=M, pm=P, persist=PERSIST, h=H):
+    floor = dict(FLOOR, **(floor or {}))
+    hist = {}                                   # (kind, name) -> its earlier rel(A, REF)
+    evs = events(a, r) if a2 is None else events(a, a2, r)
+    rows = []                                   # per event: (event, {name: (score, rel_ar, thr)}, kind-level)
+    for e in evs:
+        kind = e[1]
+        names = set(a[e]) & set(r[e]) & (set(a2[e]) if a2 is not None else set(a[e]))
+        ar = {n: rel(a[e][n], r[e][n]) for n in names}
+        ar = {n: v for n, v in ar.items() if v is not None}
+        aa = {n: rel(a[e][n], a2[e][n]) for n in ar} if a2 is not None else {}
+        a2r = {n: rel(a2[e][n], r[e][n]) for n in ar} if a2 is not None else {}
+        med = _median([v for v in ar.values() if math.isfinite(v)])
+        groups = {}
+        for n, v in ar.items():
+            groups.setdefault(peer(n), []).append(v)
+        pmed = {g: (_median(v) if len(v) >= 4 else 0.0) for g, v in groups.items()}
+        flagged = {}
+        for n, v in ar.items():
+            # a tensor with no peers (embedding, lm_head, the final norm) has no layer to stand out from: twice the
+            # kind-median margin (2026-12-16 clean wave: lm_head's logits 1.15 x over the plain margin at step 17)
+            mm = m if len(groups[peer(n)]) >= 4 else 2 * m
+            past = hist.setdefault((kind, n), [])
+            own = h * _median(past) if len(past) >= 3 else 0.0
+            past.append(v)
+            thr = max(floor.get(kind, 0.0), x * (aa.get(n) or 0.0), mm * med, pm * pmed[peer(n)], own)
+            if v > thr and (a2 is None or (a2r.get(n) or 0.0) > thr):
+                flagged[n] = (v / thr if thr > 0 else float("inf"), v, thr)
+        noise = _median([v for v in aa.values() if v is not None]) if aa else 0.0
+        kthr = max(floor.get(kind, 0.0), x * noise)
+        rows.append((e, flagged, {"median": med, "threshold": kthr, "global": med > kthr, "n": len(ar), "rel": ar}))
+    # persistence: flagged at the tensor's next PERSIST - 1 events of the same kind too -- an event too close to
+    # the end to show that is not judged (2026-12-16 clean, seed 2: a lone flag at the last step)
+    nxt = {}
+    for i, (e, fl, _) in enumerate(rows):
+        nxt[i] = [j for j in range(i + 1, len(rows)) if rows[j][0][1] == e[1]][:persist - 1]
+    for i, (e, fl, kl) in enumerate(rows):
+        js = nxt[i]
+        full = len(js) == persist - 1
+        keep = {n: v for n, v in fl.items() if full and all(n in rows[k][1] for k in js)}
+        if keep:
+            res = {"result": "FIRST", "step": e[0], "kind": e[1], "phase": PHASE[e[1]], "flagged": keep,
+                   "median": kl["median"], "events": len(rows)}
+            if e[1] == "param":
+                # Adam normalises the gradient: a backward error under the grad floor can still move the weights
+                # past theirs. The same tensors' gradients at this step, against all gradients: elevated -> bwd
+                g = next((rw for rw in rows if rw[0] == (e[0], "grad")), None)
+                mine = _median([g[2]["rel"][n] for n in keep if n in g[2]["rel"]]) if g is not None else 0.0
+                if mine > 0:      # a zero background (deterministic, the same kernels): any gradient gap counts
+                    gr = mine / g[2]["median"] if g[2]["median"] > 0 else float("inf")
+                    res["grad_ratio"] = gr
+                    if gr >= GRAD_X:
+                        res["phase"] = "bwd"
+            return res
+        if kl["global"] and full and all(rows[k][2]["global"] for k in js):
+            return {"result": "GLOBAL", "step": e[0], "kind": e[1], "phase": PHASE[e[1]], "median": kl["median"],
+                    "threshold": kl["threshold"], "events": len(rows)}
+    return {"result": "NONE_ABOVE" if rows else "NO_OVERLAP", "events": len(rows)}
+
+
+def layers_of(names):
+    out = sorted({int(mt.group(1)) for n in names for mt in [LAYER.search("." + n + ".")] if mt})
+    return ",".join(map(str, out)) if out else "-"
+
+
+def calibrate(a, r):
+    per = {}
+    for e in events(a, r):
+        for n in set(a[e]) & set(r[e]):
+            v = rel(a[e][n], r[e][n])
+            if v is not None and math.isfinite(v):
+                per.setdefault(e[1], []).append(v)
+    for kind in sorted(per, key=lambda k: ORDER.get(k, 9)):
+        v = sorted(per[kind])
+        print("TELEMETRY_CALIBRATE kind=%s n=%d median=%.3g p90=%.3g p99=%.3g max=%.3g floor_now=%.3g" % (
+            kind, len(v), v[len(v) // 2], v[int(len(v) * 0.9)], v[min(len(v) - 1, int(len(v) * 0.99))], v[-1],
+            FLOOR.get(kind, 0.0)))
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    p.add_argument("--a", required=True)
+    p.add_argument("--a2")
+    p.add_argument("--ref", required=True)
+    p.add_argument("--floor", action="append", default=[], metavar="KIND=VALUE", help="override FLOOR[kind]")
+    p.add_argument("--x", type=float, default=X)
+    p.add_argument("--m", type=float, default=M)
+    p.add_argument("--p", type=float, default=P, help="x the peers' median")
+    p.add_argument("--persist", type=int, default=PERSIST)
+    p.add_argument("--top", type=int, default=10)
+    p.add_argument("--json")
+    p.add_argument("--calibrate", action="store_true", help="the rel(A, REF) distribution of a clean pair")
+    args = p.parse_args(argv)
+    a, r = load(args.a), load(args.ref)
+    if args.calibrate:
+        calibrate(a, r)
+        return 0
+    a2 = load(args.a2) if args.a2 else None
+    fl = {k: float(v) for k, _, v in (s.partition("=") for s in args.floor)}
+    res = compare(a, a2, r, fl, args.x, args.m, args.p, args.persist)
+    if res["result"] == "FIRST":
+        top = sorted(res["flagged"].items(), key=lambda kv: -kv[1][0])
+        for n, (sc, v, thr) in top[:args.top]:
+            print("TELEMETRY_TOP name=%s score=%.3g rel=%.3g threshold=%.3g" % (n, sc, v, thr))
+        line = "FIRST step=%d phase=%s kind=%s tensors=%d layers=%s top=%s score=%.3g" % (
+            res["step"], res["phase"], res["kind"], len(top), layers_of(res["flagged"]), top[0][0], top[0][1][0])
+        if "grad_ratio" in res:
+            line += " grad_ratio=%.3g" % res["grad_ratio"]
+        res["layers"] = layers_of(res["flagged"])
+        res["flagged"] = {n: list(v) for n, v in res["flagged"].items()}
+    elif res["result"] == "GLOBAL":
+        line = "GLOBAL step=%d phase=%s kind=%s median=%.3g threshold=%.3g" % (
+            res["step"], res["phase"], res["kind"], res["median"], res["threshold"])
+    else:
+        line = "%s events=%d" % (res["result"], res["events"])
+    if args.json:
+        with open(args.json, "w") as f:
+            json.dump(res, f, indent=1)
+    print("TELEMETRY_RESULT=" + line)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

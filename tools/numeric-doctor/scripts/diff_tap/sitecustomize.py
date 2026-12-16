@@ -43,6 +43,8 @@
 #   ND_DIFF_TF32=0                 TF32 off however the model asks for it (allow_tf32, fp32_precision,
 #                                  set_float32_matmul_precision)
 #   ND_DIFF_SDPA=math              flash / mem-efficient / cuDNN SDPA off: the math backend
+#   ND_DIFF_AUTOCAST=0  ND_DIFF_OPTIM=forloop  ND_DIFF_DETERMINISTIC=1  ND_DIFF_TE_FP8=0   training switches, and
+#   ND_DIFF_TELEMETRY=<N>          the per-tensor training telemetry: nd_train_tap.py (convergence mode)
 # Each applied switch prints `[diff-tap] switch <what>`. Validated with vLLM 0.33.0, SGLang 0.5.23, transformers
 # 5.20.2, torch 2.10 (2026-11-24); re-check the patch points after an upgrade. A sitecustomize later on sys.path
 # (the image's own, or another of ours) is still run.
@@ -544,6 +546,10 @@ def _patch_hf(mod):
 
 
 def _patch_torch(torch):
+    if any(os.environ.get(k) for k in _TRAIN_ENV):
+        import nd_train_tap
+        nd_train_tap.patch_switches(torch)
+        nd_train_tap.install_telemetry(torch)
     if os.environ.get("ND_DIFF_TF32") == "0":
         m = torch.backends.cuda.matmul
         cls = type(m)
@@ -648,8 +654,16 @@ if _OUT or _REF:
 if _OUT or _REF or any(os.environ.get(k) for k in ("ND_SGLANG_DISABLE_CUDA_GRAPH", "ND_SGLANG_ATTENTION_BACKEND",
                                                    "ND_SGLANG_DTYPE")):
     _TARGETS["sglang.srt.entrypoints.engine"] = _patch_sglang_engine
-if _OUT or _REF or _FUNC or os.environ.get("ND_DIFF_TF32") == "0" or os.environ.get("ND_DIFF_SDPA"):
+_TRAIN_ENV = ("ND_DIFF_AUTOCAST", "ND_DIFF_OPTIM", "ND_DIFF_DETERMINISTIC", "ND_DIFF_TELEMETRY")
+if (_OUT or _REF or _FUNC or os.environ.get("ND_DIFF_TF32") == "0" or os.environ.get("ND_DIFF_SDPA")
+        or any(os.environ.get(k) for k in _TRAIN_ENV)):
     _TARGETS["torch"] = _patch_torch
+if os.environ.get("ND_DIFF_TE_FP8") == "0":
+    def _patch_te(mod):
+        import nd_train_tap
+        nd_train_tap.patch_te(mod)
+    for _m in ("transformer_engine.pytorch", "transformer_engine.pytorch.fp8", "transformer_engine.pytorch.quantization"):
+        _TARGETS[_m] = _patch_te
 
 
 class _Finder(importlib.abc.MetaPathFinder):

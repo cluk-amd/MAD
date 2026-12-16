@@ -24,7 +24,7 @@ every switch on its safe side, plus an fp32 extra -- `step2-converge.md`). Ledge
 
 ## What differs: `run_diff.py` (login node, no GPU, seconds)
 
-Every difference between the good and the bad run is a candidate cause, and the cheapest one to find. Compare
+Every difference between the good and the bad run is a candidate cause, and the cheapest one to find. The manifest also says which training switches apply (`step2-converge.md`: TransformerEngine installed, flash-attention, world size). Compare
 whatever exists, merged per side:
 
 ```bash

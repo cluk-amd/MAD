@@ -25,6 +25,11 @@
 # NAME=REGEX per line, groups (step, value); unset: the built-in torchtitan / Megatron / HF patterns). Last line
 #   CONVERGE_WAVE_RESULT=<DIVERGE|SAME|NOISE_TOO_HIGH|NONFINITE|NEED_SEEDS|NO_OVERLAP|NO_OUTPUTS> switch=<s|-> dir=<dir>
 #
+# Telemetry (TELEMETRY=<every N optimizer steps>, step2-converge.md *Locate*): every arm records per-tensor telemetry
+# (scripts/diff_tap/nd_train_tap.py); run it with ARMS='A A2 REF' and ONE seed (the same batches in every arm), a
+# short horizon. scripts/telemetry_compare.py names the first tensor and phase that leave REF: a
+# `TELEMETRY_RESULT=FIRST|GLOBAL|NONE_ABOVE ...` line before the last line.
+#
 # Localisation (MODULES=<request / step indices>): only A and REF run (ARMS to change), each with per-module
 # recording for those requests (ND_DIFF_MODULES) and LOCATE_ENV added to both (e.g. ND_VLLM_COMPILE=0
 # ND_VLLM_CUDAGRAPH_MODE=NONE: module forwards must run in Python); last line
@@ -70,6 +75,7 @@ run_arm() { # run_arm <line> <gpu list>
   local envs=(--env "ND_DIFF_OUT=$(rt_path "$ao")" --env "PYTHONPATH=$TAP_PP" --env PYTHONUNBUFFERED=1)
   [ -n "${TAP:-}" ] && envs+=(--env "ND_DIFF_TAP=$TAP")
   [ -n "${FUNC:-}" ] && envs+=(--env "ND_DIFF_FUNC=$FUNC")
+  [ -n "${TELEMETRY:-}" ] && envs+=(--env "ND_DIFF_TELEMETRY=$TELEMETRY")
   if [ -n "${MODULES:-}" ]; then
     envs+=(--env "ND_DIFF_MODULES=$MODULES")
     for w in ${LOCATE_ENV:-}; do envs+=(--env "$w"); done
@@ -144,6 +150,11 @@ for f in "$OUT/A/outputs.jsonl" "$OUT/REF/outputs.jsonl"; do
     "-- read ${f%/outputs.jsonl}.log; a hand-written loop: TAP=fwd, or FUNC=<the function returning the outputs>)"; exit 0; }
 done
 "$PY" "$ND_REPO_HOST/scripts/output_diff.py" "${args[@]}" | tee "$OUT/diff.txt"
+if [ -n "${TELEMETRY:-}" ] && [ -s "$OUT/A/telemetry.jsonl" ] && [ -s "$OUT/REF/telemetry.jsonl" ]; then
+  targs=(--a "$OUT/A/telemetry.jsonl" --ref "$OUT/REF/telemetry.jsonl" --json "$OUT/telemetry.json")
+  [ -s "$OUT/A2/telemetry.jsonl" ] && targs+=(--a2 "$OUT/A2/telemetry.jsonl")
+  "$PY" "$ND_REPO_HOST/scripts/telemetry_compare.py" "${targs[@]}" | tee "$OUT/telemetry.txt"
+fi
 v=$(sed -n 's/^ND_DIFF verdict=\([A-Z_]*\).*/\1/p' "$OUT/diff.txt")
 sw=$(sed -n 's/^ND_DIFF_SWITCH=\([^ ]*\).*/\1/p' "$OUT/diff.txt")
 echo "DIFF_WAVE_RESULT=${v:-ERROR} switch=${sw:--} dir=$OUT"
