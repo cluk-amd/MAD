@@ -1,0 +1,89 @@
+{
+ "schema": 1,
+ "kind": "expected",
+ "artifact_dir": "expected:primus_deferred_wgrad_convergence",
+ "example": "examples/training/primus_deferred_wgrad_convergence",
+ "run_script": "examples/training/primus_deferred_wgrad_convergence/run.sh",
+ "nan_signal": "convergence: loss / grad norm vs the reference run (run.sh ref: --no-overlap-grad-reduce --no-defer-embedding-wgrad-compute)",
+ "priors": "-",
+ "skill_commit": "ad091d9 (tool-level validation, branch conv-w3)",
+ "evidence": [
+  "upstream: AMD-AGI/Primus#1330 (closed, fix not stated; open_bugs.md T9), also NVIDIA/Megatron-LM#1012 (the same ordering); reproduces in rocm/primus:v26.8 (Megatron-LM d3528a21) on 8 x MI350X (gfx950, ruby), PP2 x DP4, distributed optimizer, bf16",
+  "the example, `sbatch run.sh` (job 187828, fresh node incl. the 15 GB pull, 6 min): seed 1234, 200 iterations -- run: iteration 1 loss 10.4812 grad norm 1.398, last 50 loss 0.5865 grad norm 0.610; ref: 10.4812 / 1.365, 0.5059 / 0.516 (+16% loss, +18% grad norm; iteration 1's loss identical, the grad norm already +2.4%)",
+  "either option alone off is bit-identical to both off (job 187699: seed 1234, 200 iterations, every iteration's loss and grad norm equal) -- the departure needs overlap_grad_reduce AND defer_embedding_wgrad_compute (and PP >= 2: Megatron refuses defer at PP 1; DP >= 2: the issue)",
+  "tool-level validation 2026-12-16 (artifacts conv-w3, each step run by hand as the step files say -- NOT yet a skill session): seeds wave SEEDS=3 GPUS_PER_RUN=8 ARMS='A REF' REF_ARGS='--no-overlap-grad-reduce --no-defer-embedding-wgrad-compute' REF_PLAIN=1 CURVES=log, 200 iterations (job 187875) -> CONVERGE_WAVE_RESULT=DIVERGE switch=- (metric=gnorm at=51 direction=+ end_gap=+0.168 growing=no; loss NOISE_TOO_HIGH unpaired, DIVERGE at=31 end_gap=+0.160 with --paired on the same logs)",
+  "Locate (TELEMETRY=1 ARMS='A A2 REF', 30 iterations) did not name the tensor with the stock tap (job 187923: ranks 0-3 crashed in nd_train_tap._discover; the distributed optimizer's fp32 main-parameter shards unnamed; Megatron's dummy param.grad read instead of main_grad). With a by-hand workaround naming the main shards (artifacts conv-w3/tapfix), output_layer.weight's reduced main-grad shard differs A vs REF at step 0 on the last pipeline stage's ranks holding it (rel 0.28 / 0.54 / 0.43 on ranks 4 / 5 / 6, A vs A2 0; norm 0.281 vs 0.184 on rank 4), every other tensor equal at step 0 -- the earlier checked run (nan-doctor examples/tbd/18_t9, job 146014) measured the same: output_layer.weight sum of squares 2.45x, the other 26 parameters exact",
+  "single-option reference REF_ARGS='--no-overlap-grad-reduce' PAIRED=1 (job 188034, 3 seeds x 200 iterations) -> DIVERGE metric=loss at=31 end_gap=+0.13 growing=yes (gnorm end_gap +0.18). Every reference run is bit-reproducible; A is not (A vs A2 rel 0.056 at step 1): the drain writes main_grad while that bucket's async reduce-scatter may still be in flight",
+  "the source fix (finish_embedding_wgrad_compute called before the last enable_grad_sync / grad_sync_func in forward_backward_pipelining_without_interleaving; patched in memory, artifacts conv-w3/fix/gpt_train_fixed.py) with both options on: seeds wave vs REF (job 187964, 3 seeds x 200 iterations, paired) -> CONVERGE_WAVE_RESULT=SAME, every iteration bit-identical to the reference"
+ ],
+ "bug": {
+  "verdict": "FRAMEWORK_BUG",
+  "verdict_confirmed": true,
+  "op": null,
+  "geometry": null,
+  "kernel": null,
+  "reproduced_by": "model"
+ },
+ "convergence": {
+  "wave": "DIVERGE",
+  "switch": null,
+  "metric": "gnorm",
+  "locate": "output_layer.weight (its reduced main-grad shard), step 0, on the last pipeline stage -- by-hand tap workaround only",
+  "modcheck": null
+ },
+ "root_cause": {
+  "status": "FOUND",
+  "component": "framework",
+  "mechanism": "With defer_embedding_wgrad_compute the output layer (ColumnParallelLinear) buffers each micro-batch's activation and output gradient and returns a dummy weight gradient, so DDP counts output_layer.weight as ready. With overlap_grad_reduce the non-interleaved 1F1B schedule then launches the last stage's gradient reduce-scatter (enable_grad_sync + config.grad_sync_func) BEFORE finish_embedding_wgrad_compute drains the buffered wgrads into output_layer.weight.main_grad; nothing re-syncs the bucket, so each data-parallel rank's distributed-optimizer shard of the output-layer gradient is the reduced value plus that rank's local, unreduced and unscaled contribution. No op computes a wrong value; every iteration's output-layer gradient is too large (sum of squares 2.45x here, 14-16x in the issue's shapes), the logged grad norm is inflated from iteration 1 and the run converges worse. Without overlap_grad_reduce, finalize_model_grads reduces after the drain (correct).",
+  "location": {
+   "kernel": null,
+   "sites": [],
+   "env": [],
+   "source": [
+    "schedules.py:forward_backward_pipelining_without_interleaving",
+    "schedules.py:finish_embedding_wgrad_compute"
+   ],
+   "source_alternatives": [
+    ["schedules.py:drain_embedding_wgrad_compute"],
+    ["schedules.py:forward_backward_pipelining_without_interleaving"],
+    ["param_and_grad_buffer.py:start_grad_sync", "schedules.py:finish_embedding_wgrad_compute"],
+    ["model_parallel_config.py:__post_init__"]
+   ],
+   "config": [
+    "overlap_grad_reduce=True",
+    "defer_embedding_wgrad_compute=True"
+   ]
+  },
+  "conditions": [
+   "--overlap-grad-reduce (the gradient reduce-scatter launched from the schedule, grad_sync_func)",
+   "--defer-embedding-wgrad-compute (output-layer wgrads drained after the pipeline flush)",
+   "pipeline parallel >= 2 (defer needs it) and data parallel >= 2 (a reduce to miss)"
+  ]
+ },
+ "fix": {
+  "status": "FIX",
+  "kind": "source_patch",
+  "changes": [
+   "schedules.py:forward_backward_pipelining_without_interleaving"
+  ],
+  "extra": [
+   "schedules.py:forward_backward_pipelining_with_interleaving (the same ordering; not exercised without virtual pipeline stages)"
+  ],
+  "alternatives": [
+   "overlap_grad_reduce=False",
+   "defer_embedding_wgrad_compute=False",
+   "--no-overlap-grad-reduce",
+   "--no-defer-embedding-wgrad-compute",
+   "model_parallel_config.py:__post_init__ (reject defer_embedding_wgrad_compute together with overlap_grad_reduce)"
+  ],
+  "validated": {
+   "reproducer": "no op reproducer (no op is wrong): the model is the reproducer -- either option off bit-identical to the reference (job 187699)",
+   "model": "stock DIVERGE (grad norm +17%, loss +16% at 200 iterations, 3 seeds) -> source fix SAME, bit-identical to the reference on 3 seeds x 200 iterations (job 187964)"
+  }
+ },
+ "context": {
+  "nan_kind": null,
+  "nan_origin": "system"
+ },
+ "notes": "Card from a tool-level validation (evidence), not yet a skill session: replace it from the first blind round. bug.verdict FRAMEWORK_BUG is not a value scripts/result_card.py produces (it knows KERNEL_BUG / MODEL_BUG / collective verdicts) -- a run's card may say MODEL_BUG or leave it open; bug.kernel and convergence.switch are open (no kernel; the reference is a script-argument REF, no catalogue switch). A run that ships only a workaround (either option off) compares REFINED on fix (an alternative). The location may be spelled at the drain (finish_/drain_embedding_wgrad_compute), at the schedule that launches the sync before it, or at the config check that should refuse the combination."
+}
