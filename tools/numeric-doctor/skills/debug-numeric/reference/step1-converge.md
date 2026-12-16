@@ -52,6 +52,31 @@ layout row is often the answer, and each is one arm of the seeds wave (`ARMS` / 
 (LR schedule, batch size, accumulation) is a **config bug**, not a numeric one: confirm it with one arm and report
 it -- no capture.
 
+## Read the run's own code (login node, seconds)
+
+A gap between two configurations of the same script is often in the script: a gradient hook, a hand-written
+learning-rate schedule, a library function or a module's forward replaced, parameters written outside the optimizer,
+rank arithmetic in the data sharding -- and most often in code that runs in only one of the two configurations (a
+flag, an environment variable with a default, the BLAS / attention backend, the world size). The seeds wave finds
+such a cause too, but at node-hours and through Locate and lockstep; reading for it costs seconds:
+
+```bash
+python3 <REPO_ROOT>/scripts/source_suspects.py <RUN_SCRIPT> [--root <REPO_ROOT>] --json <ARTIFACT_DIR>/source_suspects.json
+# SOURCE_SUSPECT <file>:<line> kind=<grad_hook|grad_write|param_write|lr_write|patch|autograd|backend_branch|env_default|rank_math> cond=<guard|-> | <line>
+# SOURCE_SUSPECTS n=<n> files=<n> lines=<n>
+```
+
+It lists lines; it does not judge them. Read each hit's function (a window around the line, not the whole file)
+and ask two things: does it run differently in A and in REF (its `cond=`, or a guard further up: a flag A sets, a
+default that depends on the environment, the backend A uses), and does it change a number the model trains on
+(a gradient, a learning rate, a weight, a forward's formula, which data a rank reads)? A line that does both is a
+**source suspect**: ledger it (file:line, what it does, the configuration it runs in) and give it its own arm in the
+seeds wave -- `ARGS_ARMS='<name>=<the flag that turns it off>'`, or, with no such flag, a patched copy of the
+script's directory with that one line disabled under `<ARTIFACT_DIR>/suspects/<name>/`, and
+`CMD_ARMS='<name>=<A's command on the copy>'` (`step2-converge.md`). At most 3 suspect arms; library code
+(site-packages) is never read here. `n=0`, or nothing that runs differently: ledger it and go on -- the cause is
+in a library, the data or the environment, and the seeds wave's switches are the bisection.
+
 ## Where the gap opens: the horizon
 
 The seeds wave runs every arm k times, so its length decides the cost. From the user's logs (one good, one bad):

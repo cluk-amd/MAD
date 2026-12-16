@@ -21,7 +21,8 @@ environment flags as `ARMS='A REF' SETS=...`, its script arguments as `REF_ARGS=
 REF's command) with `REF_PLAIN=1` (REF gets none of the catalogue's switches: A + `REF_ARGS`, nothing else); each `run_diff.py` suspect (`step1-converge.md`) is one more arm (a `SETS` value, or
 an `ARGS_ARMS` entry when it is a script argument). **Script-argument bisection:** `ARGS_ARMS='<name>=<args>;...'`
 adds one `flip_<name>` arm per entry -- A's command + `<args>` -- judged like a switch's arm: the trainer's own
-options (a `--use-*` / `--no-*` flag of the trainer), which no environment switch reaches. With
+options (a `--use-*` / `--no-*` flag of the trainer), which no environment switch reaches. `CMD_ARMS='<name>=<command>;...'`:
+`flip_<name>` runs `<command>` instead of A's -- a source suspect's patched copy (`step1-converge.md`). With
 `REF_PLAIN=1`, A and REF run the same kernels, so *Locate* uses its tighter same-kernel floors (`--same-kernels`).
 
 **The training switches** are extras, never in the default arms -- each is inert where the run does not use its
@@ -61,6 +62,7 @@ freedom and loses to the default when the runs drift apart -- `curve_compare.py`
 | `CONVERGE_WAVE_RESULT` | meaning | next |
 |---|---|---|
 | `DIVERGE switch=<s>` | A's curve leaves REF's seed band from step `at` (3 windows in a row, p < 0.01, >= 1% for the loss / 10% for the grad norm), and flipping `<s>` alone brings it back (that arm does not diverge from REF, and A diverges from it: `vs_a=DIVERGE`) | **the signal.** `<s>` names the component; the broad workaround is the switch itself (ledger it now -- step 8 reports it). Then *Into the ladder* below |
+| `DIVERGE switch=<suspect>` (a source-suspect arm, `step1-converge.md`) | the suspect line alone closes the gap: the arm is `SAME` as REF and diverges from A | **the cause is that code**: skip *Locate* and lockstep -- the wave was already the per-factor experiment (on: the gap; off: none). Go to step 7 (`step7-case-convergence.md`, the source row): say why the line is wrong, then step 8 |
 | `DIVERGE switch=NONE_SINGLE` | real, but no single switch removes it | two switches together (`ARMS`), the fp32 extra, the `run_diff.py` suspects as arms; or a config / data bug -- re-read `run_diff.json` |
 | `DIVERGE switch=-` | real; no flip arms ran (`ARMS='A REF'`, an image reference) | the bisection: a wave with the catalogue's arms, in the bad image |
 | `SAME` | equivalence shown: over the last third of `<HORIZON>` the gap's 90% interval lies inside +-1% | report it: no convergence difference between these configurations at this horizon. A gap the user still sees later: a longer `<HORIZON>` |

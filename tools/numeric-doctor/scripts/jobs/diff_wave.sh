@@ -11,7 +11,7 @@
 #   [FRAMEWORK=auto|vllm|sglang|torch] [ONLY=a,b] [DROP=a,b] [EXTRA=fp32] [SETS='VAR=VALUE ...'] \
 #   [GPUS_PER_RUN=1] [ARMS='A A2 REF ...'] [DTYPE=bfloat16] [TAP=gen,step|fwd] [FUNC=[module:]name] \
 #   [SEEDS=3 [PAIRED=1] [CURVES=tap|log] [LOGRE='loss=<regex>']] [REF_ARGS='--precision bf16' [REF_PLAIN=1]] \
-#   [ARGS_ARMS='<name>=<args>;...'] \
+#   [ARGS_ARMS='<name>=<args>;...'] [CMD_ARMS='<name>=<command>;...'] \
 #     ND_ENV=<ARTIFACT_DIR>/env.sh scripts/nd submit --name diff --gpus 8 --exclusive -- diff_wave.sh
 #
 # The inputs must be the same in every run (fixed seed, fixed data order): output_diff says INPUTS_DIFFER
@@ -73,12 +73,21 @@ fi
 # script-argument bisection arms (ARGS_ARMS='<name>=<args>;<name2>=<args2>'): flip_<name> = A's command + <args>,
 # judged like a switch's arm (curve_compare names the one that closes the gap) -- options of the trainer itself
 # (a --use-* / --no-* flag of the trainer), which no environment switch reaches
-declare -A ARGARM=()
+declare -A ARGARM=() CMDARM=()
 if [ -n "${ARGS_ARMS:-}" ]; then
   IFS=';' read -r -a _aa <<< "$ARGS_ARMS"
   for x in "${_aa[@]}"; do
     [ -n "$x" ] || continue
     ARGARM[flip_${x%%=*}]=${x#*=}; ARMLINES+=("flip_${x%%=*}|")
+  done
+fi
+# source-suspect arms (CMD_ARMS='<name>=<command>;...'): flip_<name> runs <command> instead of A's -- a patched copy
+# of the trainer with one suspect line disabled (step1-converge.md *Read the run's own code*), judged the same way
+if [ -n "${CMD_ARMS:-}" ]; then
+  IFS=';' read -r -a _ca <<< "$CMD_ARMS"
+  for x in "${_ca[@]}"; do
+    [ -n "$x" ] || continue
+    CMDARM[flip_${x%%=*}]=${x#*=}; ARMLINES+=("flip_${x%%=*}|")
   done
 fi
 # a reference that is a script argument (step1-converge.md `config:`, e.g. --precision bf16): REF_ARGS is appended to
@@ -144,6 +153,7 @@ run_arm() { # run_arm <line> <gpu list>
   case $arm in REF|REF.s*) [ -n "${REF_ARGS:-}" ] && cmd="$CMD $REF_ARGS" ;; esac
   local base=${arm%.s*}
   [ -n "${ARGARM[$base]:-}" ] && cmd="$CMD ${ARGARM[$base]}"
+  [ -n "${CMDARM[$base]:-}" ] && cmd="${CMDARM[$base]}"
   "$ND" run --gpus "$gl" --name "nd-diff-${SLURM_JOB_ID:-$$}-$arm" "${envs[@]}" -- \
     "echo DIFF_ARM $arm env=[$envw]${REF_ARGS:+ ref_args=[$REF_ARGS]}; $cmd" > "$OUT/$arm.log" 2>&1
   local rc=$? n; n=$(grep -cv '"kind": "meta"' "$ao/outputs.jsonl" 2>/dev/null; true)
