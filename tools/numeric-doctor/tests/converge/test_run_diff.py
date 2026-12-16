@@ -83,7 +83,7 @@ lg = put("g.log", "torch==2.11.0\ntransformer_engine==2.13.0\nexport NVTE_FUSED_
                   "{'loss': 2.20, 'grad_norm': 1.1, 'learning_rate': 2e-05, 'epoch': 0.02}\n"
                   "MASTER_PORT=29500\n")
 lb = put("b.log", "torch==2.11.0\ntransformer_engine==2.14.0\nexport NVTE_FUSED_ATTN=1\n"
-                  "NVTE_USE_CAST_TRANSPOSE_TRITON=1 python3 train.py\n"
+                  "NVTE_FP8_DPA=1 python3 train.py\n"
                   "Namespace(lr=0.001, micro_batch_size=8, seed=7, log_dir='/tmp/b')\n"
                   "{'loss': 2.41, 'grad_norm': 1.9, 'learning_rate': 1e-05, 'epoch': 0.01}\n"
                   "{'loss': 2.35, 'grad_norm': 2.4, 'learning_rate': 2e-05, 'epoch': 0.02}\n"
@@ -91,12 +91,19 @@ lb = put("b.log", "torch==2.11.0\ntransformer_engine==2.14.0\nexport NVTE_FUSED_
 it = items(run("--good", lg, "--bad", lb))
 keys = [i["key"] for i in it]
 check("log: TE version, the NVTE flag and micro batch are suspects",
-      {"transformer_engine", "NVTE_USE_CAST_TRANSPOSE_TRITON", "micro_batch_size"} <= {
+      {"transformer_engine", "NVTE_FP8_DPA", "micro_batch_size"} <= {
           i["key"] for i in it if i["suspect"] == "yes"}, it)
 check("log: per-step metrics (loss, lr, epoch) dropped", not ({"loss", "grad_norm", "learning_rate", "epoch"}
                                                             & set(keys)), keys)
 check("log: MASTER_PORT ignored", "MASTER_PORT" not in keys, keys)
 check("log: log_dir differs, not a suspect", any(i["key"] == "log_dir" and i["suspect"] == "no" for i in it), it)
+
+cg = put("cmd_good.txt", "python3 train_te.py --precision bf16 --steps 400 --seed 0\n")
+cb = put("cmd_bad.txt", "python3 train_te.py --precision=mxfp4 --steps 400 --seed 0 --compile\n")
+it = items(run("--good", cg, "--bad", cb))
+check("command lines: --precision differs (suspect), a flag only in one, the rest equal",
+      {(i["key"], i["good"], i["bad"], i["suspect"]) for i in it} == {("--precision", "bf16", "mxfp4", "yes"),
+                                                                       ("--compile", "-", "true", "yes")}, it)
 
 # ---- merged sides, --json, collect --------------------------------------------------------------------------
 js = os.path.join(TMP, "d.json")

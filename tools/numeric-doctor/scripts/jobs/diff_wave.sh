@@ -10,7 +10,7 @@
 #   CMD='<the model, once, as nd run takes it: e.g. python3 $ND_REPO/examples/.../serve.py --seed 0>' \
 #   [FRAMEWORK=auto|vllm|sglang|torch] [ONLY=a,b] [DROP=a,b] [EXTRA=fp32] [SETS='VAR=VALUE ...'] \
 #   [GPUS_PER_RUN=1] [ARMS='A A2 REF ...'] [DTYPE=bfloat16] [TAP=gen,step|fwd] [FUNC=[module:]name] \
-#   [SEEDS=3 [PAIRED=1] [CURVES=tap|log] [LOGRE='loss=<regex>']] \
+#   [SEEDS=3 [PAIRED=1] [CURVES=tap|log] [LOGRE='loss=<regex>']] [REF_ARGS='--precision bf16' [REF_PLAIN=1]] \
 #     ND_ENV=<ARTIFACT_DIR>/env.sh scripts/nd submit --name diff --gpus 8 --exclusive -- diff_wave.sh
 #
 # The inputs must be the same in every run (fixed seed, fixed data order): output_diff says INPUTS_DIFFER
@@ -64,6 +64,11 @@ if [ -n "${ARMS:-}" ]; then
   keep=(); for l in "${ARMLINES[@]}"; do for a in $ARMS; do [ "${l%%|*}" = "$a" ] && keep+=("$l"); done; done
   ARMLINES=("${keep[@]}")
 fi
+# a reference that is a script argument (step1-converge.md `config:`, e.g. --precision bf16): REF_ARGS is appended to
+# REF's command; REF_PLAIN=1 drops the catalogue's switches from REF (REF = A + REF_ARGS, nothing else)
+if [ "${REF_PLAIN:-0}" = 1 ]; then
+  for i in "${!ARMLINES[@]}"; do [ "${ARMLINES[$i]%%|*}" = REF ] && ARMLINES[$i]="REF|"; done
+fi
 # a switch an arm sets must not be pinned in CMD: a command-line `VAR=value cmd` wins over the arm's environment,
 # and every arm would run the user's value (2026-12-16: NVTE_USE_CAST_TRANSPOSE_TRITON=1 in CMD -> REF and the flip
 # arm ran the Triton path too, a meaningless NOISE_TOO_HIGH). Put the user's setting in the profile (EXTRA_ENV).
@@ -109,8 +114,10 @@ run_arm() { # run_arm <line> <gpu list>
   fi
   # shellcheck disable=SC2086
   for w in $envw; do envs+=(--env "$(eval "printf '%s' $w")"); done
+  local cmd=$CMD
+  case $arm in REF|REF.s*) [ -n "${REF_ARGS:-}" ] && cmd="$CMD $REF_ARGS" ;; esac
   "$ND" run --gpus "$gl" --name "nd-diff-${SLURM_JOB_ID:-$$}-$arm" "${envs[@]}" -- \
-    "echo DIFF_ARM $arm env=[$envw]; $CMD" > "$OUT/$arm.log" 2>&1
+    "echo DIFF_ARM $arm env=[$envw]${REF_ARGS:+ ref_args=[$REF_ARGS]}; $cmd" > "$OUT/$arm.log" 2>&1
   local rc=$? n; n=$(grep -cv '"kind": "meta"' "$ao/outputs.jsonl" 2>/dev/null; true)
   echo "DIFF_ARM_DONE $arm rc=$rc records=${n:-0} tap_errors=$(grep -c 'tap failed\|patching .* failed' "$OUT/$arm.log"; true)"
 }

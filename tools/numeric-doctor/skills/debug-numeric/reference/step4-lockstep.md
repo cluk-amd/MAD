@@ -65,9 +65,21 @@ nd wait rp-a rp-s --max 240
 # MODCHECK_REPLAY_RESULT=<WRONG|CLEAN> worst=<result> rel=<..>   -- WRONG in one, CLEAN in the other: the verdict
 ```
 
-Ledger both lines with the capsule's `sha256sum`. Then **step 6** packages it like a capsule reproducer: the `.pt`,
-`scripts/modcheck_replay.py`, and a `run.sh` with the two configurations; the README says which result is wrong,
-by how much, with what consistency. **Step 7**: the module names the kernel family -- a Linear's `grad.weight` is
+Ledger both lines. Then **step 6** packages and verifies it in one job -- never by hand (2026-12-16: a hand-built
+package took 12 min and six retries -- user name, aiter's cache dir, a /tmp docker cannot see):
+
+```bash
+CAPSULE=diff/<job>/A/modcheck_<module>.pt SWITCH_ENV='<the switch, e.g. TORCH_BLAS_PREFER_HIPBLASLT=0>' \
+  nd submit --name modpkg --gpus 1 --step 'step6[G1]' --wait 240 -- modcheck_package.sh
+# MODCHECK_PACKAGE_RESULT=<WRONG|CLEAN|ERROR> validate=<PASS|FAIL|-> tarball=<ART>/repro-mod-<module>.tar.gz
+```
+
+The package: the capsule, `scripts/modcheck_replay.py`, the runtime layer with the profile's image and knobs baked
+in (as the capsule packages: `scripts/env/package_lib.sh`; an `EXTRA_ENV` path in the artifact dir -- aiter's JIT
+cache -- is shipped and pointed at), `run.sh`, `validate.sh` (WRONG as is, CLEAN with `SWITCH_ENV`) and a
+README; verified from the extracted tarball in an empty environment; the ledger gets step 6's `TARBALL` line.
+`WRONG` + `validate=PASS` is a finished reproducer: step 6's other checks (`step6-finish.md`) apply to it as to a
+capsule package. **Step 7**: the module names the kernel family -- a Linear's `grad.weight` is
 its weight-gradient GEMM (`out = grad_out^T @ input`, shapes from the capsule) -> `step7-case-gemm.md`; attention ->
 the attention backend's kernel; a norm -> its fused kernel (`step5-kinds.md` twins). **Step 8**: the fix is
 validated twice -- the replay `CLEAN`, and a seeds wave of A with the fix `SAME` against REF

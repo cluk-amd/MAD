@@ -316,7 +316,13 @@ def _picklable(m):
 def _save_repro(torch, out_dir, name, m, r, ref, actual):
     safe = re.sub(r"[^\w.-]", "_", name)
     path = os.path.join(out_dir, "modcheck_%s.pt" % safe)
-    torch.save({"module_name": name, "module": _picklable(_bare(m).cpu()), "inputs": [x.cpu() if torch.is_tensor(x) else x
+    import inspect
+    try:
+        mfile = inspect.getsourcefile(type(m))
+    except (TypeError, OSError):
+        mfile = None
+    torch.save({"module_name": name, "module": _picklable(_bare(m).cpu()),
+                "module_class": "%s.%s" % (type(m).__module__, type(m).__qualname__), "module_file": mfile, "inputs": [x.cpu() if torch.is_tensor(x) else x
                                                                                    for x in r["inputs"]],
                 "grad_out": r["grad_out"][0].cpu(), "autocast": (r["autocast"][0], r["autocast"][1]),
                 "te_recipe": r.get("te_recipe"),

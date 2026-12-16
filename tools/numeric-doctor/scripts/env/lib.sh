@@ -92,6 +92,10 @@ nd_load_profile() {
       [[ $line =~ ^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)= ]] || continue
       key=${BASH_REMATCH[1]}
       [ -n "${caller[$key]:-}" ] && continue             # caller's value wins
+      # $ND_ART / $ND_REPO stay literal: nd substitutes them per run (nd_subst: the runtime's paths), and they are
+      # unset here -- `EXTRA_ENV="X=$ND_ART/..."` died with "ND_ART: unbound variable" (2026-12-16)
+      line=${line//'${ND_ART}'/'\${ND_ART}'}; line=${line//'$ND_ART'/'\$ND_ART'}
+      line=${line//'${ND_REPO}'/'\${ND_REPO}'}; line=${line//'$ND_REPO'/'\$ND_REPO'}
       eval "export $line"                                # values may use ${VAR} of earlier lines
     done < "$f"
   fi

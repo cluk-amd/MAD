@@ -10,8 +10,9 @@ Each side is one or more files, merged:
     variables of the numeric stack (HIP_*, NCCL_*, NVTE_*, ... -- PREFIXES). The strongest input: collect it in
     both images (`nd run` with each image) and the diff is complete;
   * a config file (.json, .yaml / .yml, .toml): flattened to dotted keys (kind "config");
-  * a log: `pkg==1.2.3` lines, `<pkg> version: x` lines, `VAR=value` of the PREFIXES, argparse `Namespace(...)`
-    and one-line `{...}` dict dumps -- a key seen with several values in one log is a metric, not a setting, and
+  * a log or a script: `pkg==1.2.3` lines, `<pkg> version: x` lines, `VAR=value` of the PREFIXES, the `--flag value`
+    arguments of command lines (python / torchrun / a launcher), argparse `Namespace(...)` and one-line `{...}` dict
+    dumps -- a key seen with several values in one log is a metric, not a setting, and
     is dropped.
 
 Output: one line per difference, the suspects first -- keys known to move convergence (SUSPECT: precision,
@@ -142,6 +143,12 @@ def read_log(text):
     for mt in re.finditer(r"(?m)(?:^|\s|export\s+)([A-Z][A-Z0-9_]+)=(\S*)", text):
         if mt.group(1).startswith(PREFIXES) and not NOISE_ENV.match(mt.group(1)):
             put("env", mt.group(1), mt.group(2).strip("'\""))
+    # command lines (python / torchrun / a launcher): every --flag value / --flag=value / bare --flag
+    for line in text.splitlines():
+        if not re.search(r"\b(python[\d.]*|torchrun|accelerate|deepspeed)\b|\.py\b", line) or line.lstrip().startswith("#"):
+            continue
+        for mt in re.finditer(r"(?<![\w-])(--[A-Za-z][\w.-]*)(?:[= ]+(?!--)([^\s'\"]+|'[^']*'|\"[^\"]*\"))?", line):
+            put("config", mt.group(1), (mt.group(2) or "true").strip("'\""))
     for mt in re.finditer(r"Namespace\((.*)\)", text):
         for kv in re.finditer(r"(\w+)=('[^']*'|\"[^\"]*\"|\[[^\]]*\]|[^,]+)", mt.group(1)):
             put("config", kv.group(1), kv.group(2).strip().strip("'\""))

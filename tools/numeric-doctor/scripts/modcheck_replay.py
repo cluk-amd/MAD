@@ -23,6 +23,23 @@ import argparse
 import sys
 
 
+def _model_src(capsule):
+    """A module class defined in the training script pickles as __main__.<Class>: a package ships that file as
+    model_src/<file>.py beside capsule/ -- load it and give __main__ its names, so the capsule unpickles."""
+    import glob
+    import importlib.util
+    import os
+    import __main__
+    d = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(capsule))), "model_src")
+    for f in sorted(glob.glob(os.path.join(d, "*.py"))):
+        spec = importlib.util.spec_from_file_location("nd_model_src_" + os.path.basename(f)[:-3], f)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)          # imported under its own name: its `if __name__ == "__main__"` stays off
+        for k, v in vars(mod).items():
+            if isinstance(v, type) and not hasattr(__main__, k):
+                setattr(__main__, k, v)
+
+
 def _te_autocast(recipe):
     """TransformerEngine's fp8 / fp4 autocast with the run's recipe (None: no-op)."""
     import contextlib
@@ -65,6 +82,7 @@ def main(argv=None):
     a = p.parse_args(argv)
     import torch
     dev = a.device or ("cuda" if torch.cuda.is_available() else "cpu")
+    _model_src(a.capsule)
     rec = torch.load(a.capsule, map_location="cpu", weights_only=False)
     errs = {}
     for _ in range(a.iters):

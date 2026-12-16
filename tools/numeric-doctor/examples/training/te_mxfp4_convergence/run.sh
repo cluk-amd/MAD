@@ -82,8 +82,8 @@ image_ready() {
 drun() { # drun <name> <gpu> <command...>
   local name=$1 gpu=$2 kv flag=-e envs=() t; shift 2
   [ "$RUNTIME" = apptainer ] && flag=--env
-  # the training run's own settings: the Triton cast-transpose path of TE's quantizers, as the original
-  # Flux MXFP4 recipe set it; aiter's kernel cache
+  # the training run's own settings (TE's quantizers through their Triton cast-transpose) and aiter's kernel
+  # cache
   for kv in USER="$(id -un)" LOGNAME="$(id -un)" HIP_VISIBLE_DEVICES="$gpu" AITER_LOG_LEVEL=WARNING \
             NVTE_USE_CAST_TRANSPOSE_TRITON=1 AITER_JIT_DIR="$CACHE_DIR/aiter_jit"; do
     envs+=("$flag" "$kv"); done

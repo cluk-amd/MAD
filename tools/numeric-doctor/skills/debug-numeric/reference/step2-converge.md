@@ -16,8 +16,9 @@ nd wait converge --max 240     # last line: CONVERGE_WAVE_RESULT=<verdict> switc
 The arms: A (the user's configuration), REF and one `flip_<s>` per switch of the catalogue (`python3
 scripts/configs.py list`; `ONLY` / `DROP` / `EXTRA=fp32`, `SETS='VAR=VALUE'`), each run k times as `<arm>.s<i>`
 with `ND_SEED=<i>`; no A2 (the seeds are the noise). **`<REFERENCE>` decides REF:** `none` -- the catalogue's
-reference (every switch on its safe side); `config:` -- REF is A with the good configuration's flags
-(`ARMS='A REF' SETS=...`); each `run_diff.py` suspect (`step1-converge.md`) is one more arm (a `SETS` value, or
+reference (every switch on its safe side); `config:` -- REF is A with the good configuration: its
+environment flags as `ARMS='A REF' SETS=...`, its script arguments as `REF_ARGS='--precision bf16'` (appended to
+REF's command) with `REF_PLAIN=1` (REF gets none of the catalogue's switches: A + `REF_ARGS`, nothing else); each `run_diff.py` suspect (`step1-converge.md`) is one more arm (a `SETS` value, or
 two waves when it is a script argument).
 
 **The training switches** are extras, never in the default arms -- each is inert where the run does not use its
