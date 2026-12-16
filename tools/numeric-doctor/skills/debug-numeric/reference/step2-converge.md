@@ -1,0 +1,74 @@
+# Step 2, a convergence gap: the seeds wave -- is it real, and which switch removes it
+
+Read after `step1-converge.md` (a convergence gap, `<REFERENCE>` and `<HORIZON>` set), or when a differential
+wave prints `ND_DIFF_TREND` (`step2-diff.md`). Two runs of one training configuration drift apart by themselves
+(backward atomics, amplified step by step), so one pair of curves can never show a slow divergence: each arm runs
+k times and `scripts/curve_compare.py` tests the gap against the spread of the seeds.
+
+## Run
+
+```bash
+CMD='<the model for <HORIZON> steps, once, as nd run takes it -- with --seed $ND_SEED>' SEEDS=3 \
+  ND_ENV=<ENV> scripts/nd submit --name converge --gpus 8 --exclusive --step step2 -- diff_wave.sh
+nd wait converge --max 240     # last line: CONVERGE_WAVE_RESULT=<verdict> switch=<s|-> dir=<ART>/diff/<job>
+```
+
+The arms: A (the user's configuration), REF and one `flip_<s>` per switch of the catalogue (`python3
+scripts/configs.py list`; `ONLY` / `DROP` / `EXTRA=fp32`, `SETS='VAR=VALUE'`), each run k times as `<arm>.s<i>`
+with `ND_SEED=<i>`; no A2 (the seeds are the noise). **`<REFERENCE>` decides REF:** `none` -- the catalogue's
+reference (every switch on its safe side); `config:` -- REF is A with the good configuration's flags
+(`ARMS='A REF' SETS=...`); each `run_diff.py` suspect (`step1-converge.md`) is one more arm (a `SETS` value, or
+two waves when it is a script argument). `image:` -- REF runs in the good image: a second wave with `ND_ENV=<good
+env.sh> ARMS=A` and the two waves' runs compared by hand:
+
+```bash
+python3 scripts/curve_compare.py --a <dir bad>/A.s*/outputs.jsonl --ref <dir good>/A.s*/outputs.jsonl --json ...
+```
+
+**Curves.** By default the tap's `outputs.jsonl` (the loss of every scalar `backward()`, the grad norm of
+`clip_grad_norm_`). A trainer that computes them elsewhere (Megatron, a custom clip, a loss averaged over
+micro-batches): `CURVES=log` reads each run's log with the built-in patterns or `LOGRE` (one `NAME=REGEX` per line,
+groups (step, value)) -- an eval metric the trainer logs is one more `LOGRE` line. **`PAIRED=1`** only for a short
+horizon or a very noisy loss (seed i of A and of REF see the same batches; with 3 pairs the test has 2 degrees of
+freedom and loses to the default when the runs drift apart -- `curve_compare.py`). Ledger the result line and
+`curve.txt`'s `CONVERGE_ARM` lines.
+
+## Read the verdict
+
+| `CONVERGE_WAVE_RESULT` | meaning | next |
+|---|---|---|
+| `DIVERGE switch=<s>` | A's curve leaves REF's seed band from step `at` (3 windows in a row, p < 0.01, >= 1% for the loss / 10% for the grad norm), and flipping `<s>` alone brings it back (that arm does not diverge from REF, and A diverges from it: `vs_a=DIVERGE`) | **the signal.** `<s>` names the component; the broad workaround is the switch itself (ledger it now -- step 8 reports it). Then *Into the ladder* below |
+| `DIVERGE switch=NONE_SINGLE` | real, but no single switch removes it | two switches together (`ARMS`), the fp32 extra, the `run_diff.py` suspects as arms; or a config / data bug -- re-read `run_diff.json` |
+| `DIVERGE switch=-` | real; no flip arms ran (`ARMS='A REF'`, an image reference) | the bisection: a wave with the catalogue's arms, in the bad image |
+| `SAME` | equivalence shown: over the last third of `<HORIZON>` the gap's 90% interval lies inside +-1% | report it: no convergence difference between these configurations at this horizon. A gap the user still sees later: a longer `<HORIZON>` |
+| `NOISE_TOO_HIGH` | neither: the seeds' spread hides a gap of 1% | more seeds (`SEEDS=5`), a longer horizon, `PAIRED=1` on a noisy short run; the user's `first_gap` was clear but the wave's is not: the wave did not reproduce the user's setup (image, data, steps) -- check before spending more |
+| `NONFINITE` | a run went NaN | the NaN path: step 4 with this run's command (`step4-run.md`) -- a NaN is the better signal |
+| `NO_OUTPUTS` / `NO_OVERLAP` | the tap saw no step / the arms logged different steps | `CURVES=log` (+ `LOGRE`); the same logging interval in every arm |
+
+`growing=yes` on a DIVERGE = the gap widens over the run (a bias that accumulates: a wrong kernel, precision, an
+optimizer term); `growing=no` = an offset from early on (a config difference, a wrong scale, data). `direction=-`
+(A converges *lower* than REF) is still a difference: a training loss below the reference can be a leak (a
+duplicated batch, a mask), report it the same way.
+
+## Into the ladder
+
+The tensor-level steps that turn the curve into one wrong op (per-layer telemetry, the one-step lockstep
+comparison: `docs/design-convergence-debug.md` C4-C5) are not in this version. Until they are:
+
+* **The switch names a kernel or library path** (attention backend, BLAS, TF32, an aiter / TE / Triton kernel):
+  step 4 with `step4-explode.md`'s value checks narrowed to that component -- `NAN_CAPTURE_TWIN_EVERY` /
+  `NAN_CAPTURE_VERIFY_EVERY` / `NAN_CAPTURE_RERUN_EVERY` with `NAN_CAPTURE_OP_CLASSES` / `NAN_CAPTURE_TWIN_OPS`
+  for it, armed from the window before `at` (`NAN_CAPTURE_ARM_AFTER_STEPS`); `<NAN_SIGNAL>` = the capture's own
+  `WRONG VALUE` hit. A hit: steps 5-9 as usual. No hit: the error is below the checks' per-call floors (a small
+  bias): report the switch as the workaround and `NO_ROOT_CAUSE` with the wave's evidence.
+* **The switch is a configuration** (a flag `run_diff.py` found, an optimizer choice, overlap / defer, the
+  collective protocol): validate the switch as the fix -- a seeds wave of A with it set must come back `SAME`
+  against REF -- and report it (step 9); a collective protocol: `step7-case-collective.md`.
+* **The fix is validated by the same test**: A with the fix vs REF, k seeds, `<HORIZON>` steps -> `SAME`
+  (in step 8 this test stands where a NaN fix compares NaN rates).
+
+## Cost
+
+One wave = (arms x k) runs of `<HORIZON>` steps, side by side on one node. Measured 2026-12-16 (MI350X node,
+Qwen2.5-0.5B fine-tune, 600 steps, batch 16): 6 arms x 3 seeds 5-6 min, 3 arms x 3 seeds 3 min, image cached. Narrow the arms (`ONLY`) to the `run_diff.py`
+suspects and the components the model uses before a long horizon.

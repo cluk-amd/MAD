@@ -10,12 +10,20 @@
 #   CMD='<the model, once, as nd run takes it: e.g. python3 $ND_REPO/examples/.../serve.py --seed 0>' \
 #   [FRAMEWORK=auto|vllm|sglang|torch] [ONLY=a,b] [DROP=a,b] [EXTRA=fp32] [SETS='VAR=VALUE ...'] \
 #   [GPUS_PER_RUN=1] [ARMS='A A2 REF ...'] [DTYPE=bfloat16] [TAP=gen,step|fwd] [FUNC=[module:]name] \
+#   [SEEDS=3 [PAIRED=1] [CURVES=tap|log] [LOGRE='loss=<regex>']] \
 #     ND_ENV=<ARTIFACT_DIR>/env.sh scripts/nd submit --name diff --gpus 8 --exclusive -- diff_wave.sh
 #
 # The inputs must be the same in every run (fixed seed, fixed data order): output_diff says INPUTS_DIFFER
 # otherwise. Arms run GPUS_PER_RUN GPUs each, as many at once as the node holds; the rest queue.
 # Writes <ART>/diff/<job>/: <arm>/outputs.jsonl, <arm>.log, diff.json, diff.txt. Last line:
 #   DIFF_WAVE_RESULT=<AGREE|DIVERGE|NONDETERMINISTIC|INPUTS_DIFFER|NO_OUTPUTS> switch=<s|-> dir=<dir>
+#
+# Convergence (SEEDS=<k>, step2-converge.md): every arm runs k times, `<arm>.s<i>` with ND_SEED=<i> in its environment
+# (CMD passes it to the model's seed: `--seed $ND_SEED`, expanded in the runtime like $ND_REPO); no A2 (the seeds are
+# the noise). scripts/curve_compare.py then compares A's runs with REF's (Welch; PAIRED=1: seed i of A vs seed i of
+# REF), each flip_<s> against REF, from the tap's outputs.jsonl -- or from each run's log (CURVES=log; LOGRE = one
+# NAME=REGEX per line, groups (step, value); unset: the built-in torchtitan / Megatron / HF patterns). Last line
+#   CONVERGE_WAVE_RESULT=<DIVERGE|SAME|NOISE_TOO_HIGH|NONFINITE|NEED_SEEDS|NO_OVERLAP|NO_OUTPUTS> switch=<s|-> dir=<dir>
 #
 # Localisation (MODULES=<request / step indices>): only A and REF run (ARMS to change), each with per-module
 # recording for those requests (ND_DIFF_MODULES) and LOCATE_ENV added to both (e.g. ND_VLLM_COMPILE=0
@@ -42,6 +50,15 @@ if [ -n "${MODULES:-}" ]; then ARMS=${ARMS:-"A REF"}; fi
 if [ -n "${ARMS:-}" ]; then
   keep=(); for l in "${ARMLINES[@]}"; do for a in $ARMS; do [ "${l%%|*}" = "$a" ] && keep+=("$l"); done; done
   ARMLINES=("${keep[@]}")
+fi
+if [ "${SEEDS:-0}" -ge 2 ] 2>/dev/null; then
+  case $CMD in *ND_SEED*) ;; *) echo "WARNING: CMD does not use \$ND_SEED: the seed runs differ only by nondeterminism (no data-order noise)";; esac
+  seeded=()
+  for l in "${ARMLINES[@]}"; do
+    [ "${l%%|*}" = A2 ] && continue
+    for i in $(seq 0 $((SEEDS - 1))); do seeded+=("${l%%|*}.s$i|${l#*|} ND_SEED=$i"); done
+  done
+  ARMLINES=("${seeded[@]}")
 fi
 NG=$(nd_ngpus); SLOTS=$((NG / GPR)); [ "$SLOTS" -ge 1 ] || nd_die "GPUS_PER_RUN=$GPR > $NG GPUs on this node"
 echo "diff wave: framework=$FW arms=${#ARMLINES[@]} gpus_per_run=$GPR slots=$SLOTS out=$OUT${MODULES:+ modules=$MODULES}"
@@ -83,6 +100,34 @@ if [ -n "${MODULES:-}" ]; then
   v=$(sed -n 's/^ND_DIFF_LOCATE verdict=\([A-Z_]*\).*/\1/p' "$OUT/locate.txt")
   m=$(sed -n 's/^ND_DIFF_LOCATE .* module=\([^ ]*\).*/\1/p' "$OUT/locate.txt")
   echo "DIFF_LOCATE_RESULT=${v:-ERROR}${m:+ module=$m} dir=$OUT"
+  exit 0
+fi
+
+if [ "${SEEDS:-0}" -ge 2 ] 2>/dev/null; then
+  runs() { # runs <arm>: its per-seed curve files, seed order
+    local i f; for i in $(seq 0 $((SEEDS - 1))); do
+      if [ "${CURVES:-tap}" = log ]; then f=$OUT/$1.s$i.log; else f=$OUT/$1.s$i/outputs.jsonl; fi
+      [ -s "$f" ] && printf '%s\n' "$f"
+    done
+  }
+  mapfile -t RA < <(runs A); mapfile -t RR < <(runs REF)
+  if [ "${#RA[@]}" -eq 0 ] || [ "${#RR[@]}" -eq 0 ]; then
+    echo "CONVERGE_WAVE_RESULT=NO_OUTPUTS switch=- dir=$OUT  (A: ${#RA[@]} runs, REF: ${#RR[@]} with curves -- read"\
+      "$OUT/A.s0.log; a trainer that never calls clip_grad_norm_ / a scalar backward: CURVES=log)"; exit 0
+  fi
+  args=(--a "${RA[@]}" --ref "${RR[@]}" --json "$OUT/curve.json")
+  [ "${PAIRED:-0}" = 1 ] && args+=(--paired)
+  while IFS= read -r r; do [ -n "$r" ] && args+=(--re "$r"); done <<< "${LOGRE:-}"
+  for l in "${ARMLINES[@]}"; do
+    a=${l%%|*}; a=${a%.s*}
+    case $a in flip_*) case " ${done_arms:-} " in *" $a "*) ;; *)
+      done_arms="${done_arms:-} $a"; mapfile -t RX < <(runs "$a")
+      [ "${#RX[@]}" -gt 0 ] && args+=(--arm "${a#flip_}=$(IFS=,; echo "${RX[*]}")") ;; esac ;; esac
+  done
+  "$PY" "$ND_REPO_HOST/scripts/curve_compare.py" "${args[@]}" | tee "$OUT/curve.txt"
+  v=$(sed -n 's/^CONVERGE_RESULT=\([A-Z_]*\).*/\1/p' "$OUT/curve.txt")
+  sw=$(sed -n 's/^CONVERGE_SWITCH=\([^ ]*\).*/\1/p' "$OUT/curve.txt")
+  echo "CONVERGE_WAVE_RESULT=${v:-ERROR} switch=${sw:--} dir=$OUT"
   exit 0
 fi
 
