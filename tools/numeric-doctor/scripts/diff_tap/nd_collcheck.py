@@ -21,7 +21,7 @@ import os
 
 import nd_lockstep
 
-_C = {"seq": 0, "file": None, "data_step": -1}
+_C = {"seq": {}, "file": None, "data_step": -1}
 _K = 4
 _MAX = int(float(os.environ.get("ND_DIFF_COLLCHECK_MAX", str(64 << 20))))
 
@@ -36,6 +36,24 @@ def _rank():
 
 def _active():
     return nd_lockstep.in_window(nd_lockstep._L.get("step", -1)) and not nd_lockstep.BUSY[0]
+
+
+def _next_seq(dist, group):
+    """The call's number within its process group: every member counts the same calls (a per-rank counter paired
+    one pipeline stage's all-reduce with another stage's, 2026-12-17)."""
+    key = tuple(_ranks(dist, group))
+    _C["seq"][key] = _C["seq"].get(key, 0) + 1
+    return _C["seq"][key]
+
+
+def _coalescing(dist, group):
+    """Inside torch.distributed's coalescing manager a call is only queued (an IllegalWork comes back, nothing has run
+    yet): it cannot be waited for or read -- recorded as skipped (Megatron's grad sync, 2026-12-17)."""
+    try:
+        from torch.distributed.distributed_c10d import _world, _get_default_group
+        return (group if group is not None else _get_default_group()) in _world.pg_coalesce_state
+    except Exception:                                         # noqa: BLE001
+        return False
 
 
 def _signs(torch, seq, n, device):
@@ -79,9 +97,8 @@ def install(torch):
     def all_reduce(tensor, op=dist.ReduceOp.SUM, group=None, async_op=False):
         if not _active():
             return o_ar(tensor, op=op, group=group, async_op=async_op)
-        _C["seq"] += 1
-        seq, n = _C["seq"], tensor.numel()
-        if n > _MAX:
+        seq, n = _next_seq(dist, group), tensor.numel()
+        if n > _MAX or _coalescing(dist, group):
             _write(dict(_base("all_reduce", seq, _ranks(dist, group), tensor, str(op)), skipped=True))
             return o_ar(tensor, op=op, group=group, async_op=async_op)
         r = _signs(torch, seq, n, tensor.device)
@@ -96,9 +113,8 @@ def install(torch):
         def reduce_scatter(output, input, op=dist.ReduceOp.SUM, group=None, async_op=False):
             if not _active():
                 return orig(output, input, op=op, group=group, async_op=async_op)
-            _C["seq"] += 1
-            seq, n = _C["seq"], output.numel()
-            if input.numel() > _MAX:
+            seq, n = _next_seq(dist, group), output.numel()
+            if input.numel() > _MAX or _coalescing(dist, group):
                 _write(dict(_base("reduce_scatter", seq, _ranks(dist, group), input, str(op)), skipped=True))
                 return orig(output, input, op=op, group=group, async_op=async_op)
             r = _signs(torch, seq, n, input.device)
@@ -116,9 +132,8 @@ def install(torch):
         def all_gather(output_tensor, input_tensor, group=None, async_op=False):
             if not _active():
                 return orig(output_tensor, input_tensor, group=group, async_op=async_op)
-            _C["seq"] += 1
-            seq, n = _C["seq"], input_tensor.numel()
-            if output_tensor.numel() > _MAX:
+            seq, n = _next_seq(dist, group), input_tensor.numel()
+            if output_tensor.numel() > _MAX or _coalescing(dist, group):
                 _write(dict(_base("all_gather", seq, _ranks(dist, group), input_tensor), skipped=True))
                 return orig(output_tensor, input_tensor, group=group, async_op=async_op)
             r = _signs(torch, seq, n, input_tensor.device)
@@ -153,8 +168,7 @@ def install(torch):
                 t.div_(dist.get_world_size())
                 rec = None
                 if _active():
-                    _C["seq"] += 1
-                    seq, n = _C["seq"], t.numel()
+                    seq, n = _next_seq(dist, None), t.numel()
                     if n <= _MAX:
                         r = _signs(torch, seq, n, t.device)
                         rec = (dict(_base("all_reduce", seq, _ranks(dist, None), t, "ReduceOp.SUM"), inp=_proj(torch, r, t),

@@ -11,6 +11,7 @@
 #   [FRAMEWORK=auto|vllm|sglang|torch] [ONLY=a,b] [DROP=a,b] [EXTRA=fp32] [SETS='VAR=VALUE ...'] \
 #   [GPUS_PER_RUN=1] [ARMS='A A2 REF ...'] [DTYPE=bfloat16] [TAP=gen,step|fwd] [FUNC=[module:]name] \
 #   [SEEDS=3 [PAIRED=1] [CURVES=tap|log] [LOGRE='loss=<regex>']] [REF_ARGS='--precision bf16' [REF_PLAIN=1]] \
+#   [ARGS_ARMS='<name>=<args>;...'] \
 #     ND_ENV=<ARTIFACT_DIR>/env.sh scripts/nd submit --name diff --gpus 8 --exclusive -- diff_wave.sh
 #
 # The inputs must be the same in every run (fixed seed, fixed data order): output_diff says INPUTS_DIFFER
@@ -19,7 +20,8 @@
 #   DIFF_WAVE_RESULT=<AGREE|DIVERGE|NONDETERMINISTIC|INPUTS_DIFFER|NO_OUTPUTS> switch=<s|-> dir=<dir>
 #
 # Convergence (SEEDS=<k>, step2-converge.md): every arm runs k times, `<arm>.s<i>` with ND_SEED=<i> in its environment
-# (CMD passes it to the model's seed: `--seed $ND_SEED`, expanded in the runtime like $ND_REPO); no A2 (the seeds are
+# (CMD passes it to the model's seed: `--seed $ND_SEED`, or $ND_SEED1 = ND_SEED + 1 for a trainer that rejects 0 --
+# Megatron; expanded in the runtime like $ND_REPO); no A2 (the seeds are
 # the noise). scripts/curve_compare.py then compares A's runs with REF's (Welch; PAIRED=1: seed i of A vs seed i of
 # REF), each flip_<s> against REF, from the tap's outputs.jsonl -- or from each run's log (CURVES=log; LOGRE = one
 # NAME=REGEX per line, groups (step, value); unset: the built-in torchtitan / Megatron / HF patterns). Last line
@@ -68,6 +70,17 @@ if [ -n "${ARMS:-}" ]; then
   keep=(); for l in "${ARMLINES[@]}"; do for a in $ARMS; do [ "${l%%|*}" = "$a" ] && keep+=("$l"); done; done
   ARMLINES=("${keep[@]}")
 fi
+# script-argument bisection arms (ARGS_ARMS='<name>=<args>;<name2>=<args2>'): flip_<name> = A's command + <args>,
+# judged like a switch's arm (curve_compare names the one that closes the gap) -- options of the trainer itself
+# (a --use-* / --no-* flag of the trainer), which no environment switch reaches
+declare -A ARGARM=()
+if [ -n "${ARGS_ARMS:-}" ]; then
+  IFS=';' read -r -a _aa <<< "$ARGS_ARMS"
+  for x in "${_aa[@]}"; do
+    [ -n "$x" ] || continue
+    ARGARM[flip_${x%%=*}]=${x#*=}; ARMLINES+=("flip_${x%%=*}|")
+  done
+fi
 # a reference that is a script argument (step1-converge.md `config:`, e.g. --precision bf16): REF_ARGS is appended to
 # REF's command; REF_PLAIN=1 drops the catalogue's switches from REF (REF = A + REF_ARGS, nothing else)
 if [ "${REF_PLAIN:-0}" = 1 ]; then
@@ -91,7 +104,7 @@ if [ "${SEEDS:-0}" -ge 2 ] 2>/dev/null; then
   seeded=()
   for l in "${ARMLINES[@]}"; do
     [ "${l%%|*}" = A2 ] && continue
-    for i in $(seq 0 $((SEEDS - 1))); do seeded+=("${l%%|*}.s$i|${l#*|} ND_SEED=$i"); done
+    for i in $(seq 0 $((SEEDS - 1))); do seeded+=("${l%%|*}.s$i|${l#*|} ND_SEED=$i ND_SEED1=$((i + 1))"); done
   done
   ARMLINES=("${seeded[@]}")
 fi
@@ -129,6 +142,8 @@ run_arm() { # run_arm <line> <gpu list>
   for w in $envw; do envs+=(--env "$(eval "printf '%s' $w")"); done
   local cmd=$CMD
   case $arm in REF|REF.s*) [ -n "${REF_ARGS:-}" ] && cmd="$CMD $REF_ARGS" ;; esac
+  local base=${arm%.s*}
+  [ -n "${ARGARM[$base]:-}" ] && cmd="$CMD ${ARGARM[$base]}"
   "$ND" run --gpus "$gl" --name "nd-diff-${SLURM_JOB_ID:-$$}-$arm" "${envs[@]}" -- \
     "echo DIFF_ARM $arm env=[$envw]${REF_ARGS:+ ref_args=[$REF_ARGS]}; $cmd" > "$OUT/$arm.log" 2>&1
   local rc=$? n; n=$(grep -cv '"kind": "meta"' "$ao/outputs.jsonl" 2>/dev/null; true)
@@ -211,6 +226,7 @@ if [ -n "${TELEMETRY:-}" ] && [ -s "$OUT/A/telemetry.jsonl" ] && [ -s "$OUT/REF/
     rk=$(sed -n 's/^telemetry\.r\([0-9]*\)\.jsonl$/\1/p' <<<"$f"); rk=${rk:-0}
     targs=(--a "$fa" --ref "$OUT/REF/$f" --json "$OUT/telemetry.r$rk.json")
     [ -s "$OUT/A2/$f" ] && targs+=(--a2 "$OUT/A2/$f")
+    [ "${REF_PLAIN:-0}" = 1 ] && targs+=(--same-kernels)
     [ "${LOCKSTEP:-0}" = 1 ] && targs+=(--lockstep --steps "${LOCKSTEP_FROM:-1}-$(( ${LOCKSTEP_FROM:-1} + ${LOCKSTEP_STEPS:-3} - 1 ))")
     "$PY" "$ND_REPO_HOST/scripts/telemetry_compare.py" "${targs[@]}" | sed "s/^TELEMETRY_RESULT=/TELEMETRY_RESULT[rank $rk]=/" >> "$OUT/telemetry.txt"
   done

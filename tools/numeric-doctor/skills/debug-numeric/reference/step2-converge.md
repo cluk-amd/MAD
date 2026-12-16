@@ -15,11 +15,14 @@ nd wait converge --max 240     # last line: CONVERGE_WAVE_RESULT=<verdict> switc
 
 The arms: A (the user's configuration), REF and one `flip_<s>` per switch of the catalogue (`python3
 scripts/configs.py list`; `ONLY` / `DROP` / `EXTRA=fp32`, `SETS='VAR=VALUE'`), each run k times as `<arm>.s<i>`
-with `ND_SEED=<i>`; no A2 (the seeds are the noise). **`<REFERENCE>` decides REF:** `none` -- the catalogue's
+with `ND_SEED=<i>` (`$ND_SEED1` = i + 1 for a trainer that rejects seed 0: Megatron); no A2 (the seeds are the noise). **`<REFERENCE>` decides REF:** `none` -- the catalogue's
 reference (every switch on its safe side); `config:` -- REF is A with the good configuration: its
 environment flags as `ARMS='A REF' SETS=...`, its script arguments as `REF_ARGS='--precision bf16'` (appended to
 REF's command) with `REF_PLAIN=1` (REF gets none of the catalogue's switches: A + `REF_ARGS`, nothing else); each `run_diff.py` suspect (`step1-converge.md`) is one more arm (a `SETS` value, or
-two waves when it is a script argument).
+an `ARGS_ARMS` entry when it is a script argument). **Script-argument bisection:** `ARGS_ARMS='<name>=<args>;...'`
+adds one `flip_<name>` arm per entry -- A's command + `<args>` -- judged like a switch's arm: the trainer's own
+options (a `--use-*` / `--no-*` flag of the trainer), which no environment switch reaches. With
+`REF_PLAIN=1`, A and REF run the same kernels, so *Locate* uses its tighter same-kernel floors (`--same-kernels`).
 
 **The training switches** are extras, never in the default arms -- each is inert where the run does not use its
 component and would cost k runs for nothing. Add them by what the run uses (the `run_diff.py` manifest, the
@@ -102,7 +105,10 @@ rank (`TELEMETRY_RESULT[rank k]`), and each arm's own ranks are checked against 
 `TELEMETRY_DATA shared=<ranks>` (those ranks read the same batches: in a data-parallel group, duplicated data) and
 `TELEMETRY_REPLICAS=DIVERGE step=<t> tensor=<t> ranks=<r>` (replicated weights or gradients that should agree bit for
 bit do not: a collective, an RNG, data or ordering fault on those ranks; FSDP shards, `@shard`, are not compared
-across ranks). `COLLCHECK=1` adds the collective check (`step4-lockstep.md`). Validated 2026-12-16 on planted faults in an
+across ranks). Ranks are grouped first (`TELEMETRY_GROUPS`): by equal first-step weights (data-parallel replicas),
+else -- tensor / pipeline parallel, nothing replicated -- by the same module and parameter set; data and replicas
+are checked within a group only. A kind with under 4 tensors (a pipeline stage's few parameters) that moves as a
+whole is reported `FIRST` with the tensors named, not `GLOBAL`. `COLLCHECK=1` adds the collective check (`step4-lockstep.md`). Validated 2026-12-16 on planted faults in an
 FSDP2 run of 8 ranks (data, a collective, a gradient on every replica): each localised; a clean pair `NONE_ABOVE`.
 
 **Compare against the fixing arm** when REF changes many switches at once: `ARMS='A A2 flip_<s>'` and

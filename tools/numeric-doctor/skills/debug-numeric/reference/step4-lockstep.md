@@ -33,7 +33,10 @@ nd wait lockstep --max 240     # TELEMETRY_RESULT=..., MODCHECK_RESULT=... befor
   DDP's buckets through a comm hook) is checked from the ranks' random-sign projections -- linear, so a correct
   SUM's output projection is the sum of the inputs' (`scripts/collcheck_compare.py`, per arm:
   `COLLCHECK_RESULT=WRONG step=<t> seq=<s> op=<op> ranks=<r> rel=<..>` / `OK calls=<n>`). A WRONG on A and OK on REF
-  = the collective path A takes (protocol, algorithm, the transport) -> `step7-case-collective.md`; R3
+  = the collective path A takes (protocol, algorithm, the transport) -> `step7-case-collective.md`. Calls are
+  numbered per process group (tensor-, pipeline- and data-parallel groups each count their own); calls queued in
+  torch's coalescing manager (Megatron's gradient sync) cannot be read before they run and are recorded `skipped`
+  -- a Megatron run's `OK` covers its other collectives only. R3
   (`collective_r3.py`) records one call in full for the replay.
 * Several ranks: each rank saves and loads its own state (`state_<t>.r<k>.pt`: local shards, the optimizer's
   per-parameter state), REF runs first; the module check compares outputs and input gradients only for sharded

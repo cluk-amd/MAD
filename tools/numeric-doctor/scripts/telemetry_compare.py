@@ -68,7 +68,12 @@ LOCKSTEP_FLOOR = {"act": 0.03, "grad": 0.2, "param": 1.5e-4}
 # steadier than one tensor, so the per-tensor p99 above hid a planted fault (median 1.1e-3 at step 40)
 GLOBAL_FLOOR = {"act": 0.035, "grad": 0.23, "param": 5.7e-4}
 LOCKSTEP_GLOBAL_FLOOR = {"act": 0.013, "grad": 0.075, "param": 4e-5}
-IMPL_KEYS = ("foreach", "fused", "capturable", "differentiable")   # how the optimizer runs, not what it computes
+IMPL_KEYS = ("foreach", "fused", "capturable", "differentiable")
+# REF = A with other script arguments, the same kernels (REF_PLAIN=1): two correct runs then differ only by the
+# run-to-run noise, which A vs A2 measures (X x it); these floors only keep exact-zero noise from flagging rounding
+# of a reordered sum (2026-12-17, Megatron: the output layer's gradient rel 0.28 with A vs A2 exactly 0 was under
+# the cross-kernel floor 0.37)
+SAME_KERNEL_FLOOR = {"act": 1e-3, "grad": 1e-3, "param": 1e-5}   # how the optimizer runs, not what it computes
 X = 5.0       # x the run-to-run noise (A vs A2)
 M = 5.0       # x the event's median over the kind: an outlier tensor
 P = 5.0       # x the median of its peers (the same parameter / module in the other layers, >= 4 of them)
@@ -110,9 +115,15 @@ def load(path):
 
 
 def replicas(paths, tol=1e-6):
-    """One run's rank files: which ranks saw the same batch at every step (a data-parallel group must not), and the
-    first step / tensor where replicated tensors (not `@shard`) differ between ranks (a collective, an RNG, a data
-    or an ordering fault on some ranks -- DDP / replicated parameters agree bit for bit after each step)."""
+    """One run's rank files. Replica groups are found from the data, not from torch.distributed: ranks whose
+    weights (not `@shard`) agree at their first common step are replicas of one model piece -- the data-parallel
+    group of a pipeline stage / a tensor-parallel slice -- and ranks of different stages or slices, whose same-named
+    tensors are other layers, are never compared (2026-12-17, Megatron PP2 x DP4: comparing every rank with rank 0
+    gave a false DIVERGE in every arm). Within a group: which ranks saw the same batch at every step (a
+    data-parallel group must not -- pipeline / tensor-parallel peers of different groups may), and the first step /
+    weight where its members stop agreeing (a collective, an RNG, a data or an ordering fault on some replicas).
+    Only weights are compared: gradients before the reduce differ by design. Ranks with nothing replicated (FSDP2)
+    form a group when they hold the same set of shards."""
     import re as _re
     runs = {}
     for p in paths:
@@ -120,37 +131,71 @@ def replicas(paths, tol=1e-6):
         runs[int(m.group(1)) if m else 0] = load(p)
     ranks = sorted(runs)
     out = []
-    # data: ranks whose fingerprints are equal at every common step
-    steps = sorted(set.intersection(*[set(DATA[id(runs[r])]) for r in ranks])) if ranks else []
-    groups = {}
+    if not ranks:
+        return out
+
+    def first_param(r):
+        ps = sorted(t for t, k in runs[r] if k == "param")
+        return runs[r][(ps[0], "param")] if ps else {}
+    fp = {r: first_param(r) for r in ranks}
+
+    def modules(r):
+        acts = sorted(t for t, k in runs[r] if k == "act")
+        return set(runs[r][(acts[0], "act")]) if acts else set()
+    md = {r: modules(r) for r in ranks}
+
+    def same(r1, r2):
+        common = [n for n in fp[r1] if not n.endswith("@shard") and n in fp[r2]]
+        if common:
+            return all((rel(fp[r1][n], fp[r2][n]) or 0.0) <= tol for n in common)
+        # nothing replicated (FSDP2, Megatron's distributed optimizer: every weight a shard, and a distributed
+        # optimizer's ranks even own different shards): the same modules run = the same model piece, one data-parallel
+        # group; a pipeline stage runs other layers. Without activations: the same set of shards.
+        if md[r1] or md[r2]:
+            return md[r1] == md[r2]
+        return bool(fp[r1]) and set(fp[r1]) == set(fp[r2])
+    groups = []
     for r in ranks:
-        key = tuple(DATA[id(runs[r])][t] for t in steps)
-        groups.setdefault(key, []).append(r)
-    shared = [g for g in groups.values() if len(g) > 1]
-    if steps:
-        out.append("TELEMETRY_DATA steps=%d %s" % (len(steps), "shared=" + ";".join(",".join(map(str, g)) for g in shared)
-                                                   if shared else "distinct (every rank its own batches)"))
-    # replicas: tensors every rank has, not shards, compared with rank min(ranks)
-    first = None
-    ref = runs[ranks[0]] if ranks else {}
-    for e in events(*[runs[r] for r in ranks]) if ranks else []:
-        if e[1] == "act":
-            continue                     # activations differ by design (each rank its own batch)
-        for n in ref[e]:
-            if n.endswith("@shard") or not all(n in runs[r][e] for r in ranks):
-                continue
-            bad = [r for r in ranks[1:] if (rel(runs[r][e][n], ref[e][n]) or 0.0) > tol]
-            if bad:
-                first = (e, n, bad)
+        for g in groups:
+            if same(g[0], r):
+                g.append(r)
                 break
-        if first:
-            break
+        else:
+            groups.append([r])
+    out.append("TELEMETRY_GROUPS %s  (replicas: equal weights at the first step)" % " | ".join(
+        ",".join(map(str, g)) for g in groups))
+    shared_all, first = [], None
+    for g in groups:
+        if len(g) < 2:
+            continue
+        steps = sorted(set.intersection(*[set(DATA[id(runs[r])]) for r in g]))
+        by = {}
+        for r in g:
+            by.setdefault(tuple(DATA[id(runs[r])][t] for t in steps), []).append(r)
+        shared_all += [x for x in by.values() if len(x) > 1 and steps]
+        ref = runs[g[0]]
+        for e in events(*[runs[r] for r in g]):
+            if e[1] != "param":
+                continue
+            for n in ref[e]:
+                if n.endswith("@shard") or not all(n in runs[r][e] for r in g):
+                    continue
+                bad = [r for r in g[1:] if (rel(runs[r][e][n], ref[e][n]) or 0.0) > tol]
+                if bad:
+                    if first is None or e[0] < first[0][0]:
+                        first = (e, n, bad, g[0])
+                    break
+            if first and first[0][0] <= e[0]:
+                break
+    out.append("TELEMETRY_DATA %s" % ("shared=" + ";".join(",".join(map(str, x)) for x in shared_all) +
+                                      " (replicas of one group read the same batches)"
+                                      if shared_all else "distinct within every replica group"))
     if first:
-        (t, k), n, bad = first
+        (t, k), n, bad, base = first
         out.append("TELEMETRY_REPLICAS=DIVERGE step=%d kind=%s tensor=%s ranks=%s (vs rank %d)" % (
-            t, k, n, ",".join(map(str, bad)), ranks[0]))
-    elif ranks:
-        out.append("TELEMETRY_REPLICAS=AGREE ranks=%d" % len(ranks))
+            t, k, n, ",".join(map(str, bad)), base))
+    else:
+        out.append("TELEMETRY_REPLICAS=AGREE groups=%d" % sum(len(g) > 1 for g in groups))
     return out
 
 
@@ -271,6 +316,12 @@ def compare(a, a2, r, floor=None, x=X, m=M, pm=P, persist=PERSIST, h=H, gfloor=N
                    "group_median": cls[g], "median": kl["median"], "tensors": len(members), "events": len(rows)}
             _phase_fix(res, rows, e, members)
             return res
+        if kl["global"] and kl["n"] < 4 and full and all(rows[k][2]["global"] for k in js):
+            # one or a few tensors (a pipeline rank whose optimizer holds one weight): name them, not "everything"
+            tens = sorted(kl["rel"], key=lambda n: -(kl["rel"][n] or 0.0))
+            return {"result": "FIRST", "step": e[0], "kind": e[1], "phase": PHASE[e[1]],
+                    "flagged": {n: ((kl["rel"][n] or 0.0) / kl["threshold"], kl["rel"][n], kl["threshold"]) for n in tens},
+                    "median": kl["median"], "events": len(rows)}
         if kl["global"] and full and all(rows[k][2]["global"] for k in js):
             res = {"result": "GLOBAL", "step": e[0], "kind": e[1], "phase": PHASE[e[1]], "median": kl["median"],
                    "threshold": kl["threshold"], "events": len(rows)}
@@ -334,6 +385,9 @@ def main(argv=None):
     p.add_argument("--calibrate", action="store_true", help="the rel(A, REF) distribution of a clean pair")
     p.add_argument("--steps", help="FROM-TO: judge only these steps (a lockstep window)")
     p.add_argument("--lockstep", action="store_true", help="a lockstep wave: LOCKSTEP_FLOOR (one step's numerics)")
+    p.add_argument("--same-kernels", action="store_true",
+                   help="REF differs from A in script arguments only (diff_wave REF_PLAIN=1): both run the same kernels, so "
+                        "no implementation noise -- floors SAME_KERNEL_FLOOR, the A vs A2 noise decides")
     args = p.parse_args(argv)
     if args.replicas:
         for line in replicas(args.replicas):
@@ -357,6 +411,8 @@ def main(argv=None):
         a2 = keep(a2)
     fl = dict(LOCKSTEP_FLOOR) if args.lockstep else {}
     gfl = dict(LOCKSTEP_GLOBAL_FLOOR) if args.lockstep else {}
+    if args.same_kernels:
+        fl, gfl = dict(SAME_KERNEL_FLOOR), dict(SAME_KERNEL_FLOOR)
     fl.update({k: float(v) for k, _, v in (s.partition("=") for s in args.floor)})
     res = compare(a, a2, r, fl, args.x, args.m, args.p, args.persist, gfloor=gfl)
     if res["result"] == "FIRST":

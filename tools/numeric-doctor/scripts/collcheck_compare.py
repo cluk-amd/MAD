@@ -49,9 +49,9 @@ def _sum(vs):
 def check(recs, tol16=2e-2, tol32=1e-4):
     calls = {}
     for r in recs:
-        calls.setdefault((r["step"], r["seq"], r["op"]), {})[r["rank"]] = r
+        calls.setdefault((r["step"], tuple(r["group"]), r["seq"], r["op"]), {})[r["rank"]] = r   # seq: per group
     wrong, judged, incomplete, worst = [], 0, 0, 0.0
-    for (t, seq, op), by in sorted(calls.items()):
+    for (t, _g, seq, op), by in sorted(calls.items()):
         any_r = next(iter(by.values()))
         if any_r.get("skipped"):
             continue
