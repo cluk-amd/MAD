@@ -97,10 +97,20 @@ layers and its own earlier steps (the rules: its docstring).
 | `GLOBAL step=<t> phase=<p> kind=<k>` | every tensor of that kind moves at once: a global setting (precision, a library everywhere, the optimizer on all parameters) | the switch the seeds wave named is the answer; report it |
 | `NONE_ABOVE` | no tensor leaves the noise within the horizon | the fault needs state (fp8 amax history, optimizer moments): a longer horizon, or `TELEMETRY=<N>` with a later start; or it is in data / config, not a kernel |
 
+**Several ranks** (`GPUS_PER_RUN=8`, `CMD` = the `torchrun` line): every rank records; the comparison runs rank by
+rank (`TELEMETRY_RESULT[rank k]`), and each arm's own ranks are checked against each other --
+`TELEMETRY_DATA shared=<ranks>` (those ranks read the same batches: in a data-parallel group, duplicated data) and
+`TELEMETRY_REPLICAS=DIVERGE step=<t> tensor=<t> ranks=<r>` (replicated weights or gradients that should agree bit for
+bit do not: a collective, an RNG, data or ordering fault on those ranks; FSDP shards, `@shard`, are not compared
+across ranks). `COLLCHECK=1` adds the collective check (`step4-lockstep.md`). Validated 2026-12-16 (FSDP2, 8 ranks):
+duplicated shards -> `shared=0..7`; one rank's biased reduce-scatter -> `COLLCHECK_RESULT=WRONG ... ranks=3`; the same
+wrong gradient on every replica -> `FIRST ... embed_tokens.weight@shard` on all 8 ranks; a clean pair `NONE_ABOVE`.
+
 **Compare against the fixing arm** when REF changes many switches at once: `ARMS='A A2 flip_<s>'` and
 `telemetry_compare.py --a A/... --a2 A2/... --ref flip_<s>/telemetry.jsonl` by hand -- only that switch differs.
 A marginal verdict (score near 1): calibrate on a clean pair of this model (`telemetry_compare.py --calibrate`)
-and pass `--floor kind=<p99>`. Limits: rank 0 only; plain-tensor parameters (FSDP / DTensor shards: not yet);
+and pass `--floor kind=<p99>`. Limits: tensors under 256 elements (per rank) are not recorded; gradients are read as backward writes them,
+before any clipping;
 modules inside a torch.compile'd region are seen at its boundary only (`TORCHDYNAMO_DISABLE=1` on all three arms
 when the switch is not compile). Validated 2026-12-16 (Qwen2.5-0.5B fine-tune, 50 steps, MI350X): 4 clean pairs
 `NONE_ABOVE`; a gradient bias planted in layers {10,12,14}, {3,20}, {7} and a weak one in {12} (invisible to the

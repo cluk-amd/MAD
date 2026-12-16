@@ -85,11 +85,12 @@ GRAD_X = 1.5  # a weight first: its gradient at that step >= this x the gradient
 LAYER = re.compile(r"(?:^|\.)(?:layers|layer|h|blocks|block)\.(\d+)\.")
 
 
-HP = {}       # path -> {step: {"g<i>.<key>": value}}: the optimizer's hyperparameters per step (kind hparam)
+HP = {}       # id(events) -> {step: {"g<i>.<key>": value}}: the optimizer's hyperparameters per step (kind hparam)
+DATA = {}     # id(events) -> {step: fingerprint of the step's batch} (kind data)
 
 
 def load(path):
-    ev, hp = {}, {}
+    ev, hp, dt = {}, {}, {}
     with open(path) as f:
         for line in f:
             line = line.strip()
@@ -99,9 +100,58 @@ def load(path):
             if r["kind"] == "hparam":
                 hp[r["step"]] = r["h"]
                 continue
+            if r["kind"] == "data":
+                dt[r["step"]] = r["fp"]
+                continue
             ev[(r["step"], r["kind"])] = r["v"]
     HP[id(ev)] = hp
+    DATA[id(ev)] = dt
     return ev
+
+
+def replicas(paths, tol=1e-6):
+    """One run's rank files: which ranks saw the same batch at every step (a data-parallel group must not), and the
+    first step / tensor where replicated tensors (not `@shard`) differ between ranks (a collective, an RNG, a data
+    or an ordering fault on some ranks -- DDP / replicated parameters agree bit for bit after each step)."""
+    import re as _re
+    runs = {}
+    for p in paths:
+        m = _re.search(r"\.r(\d+)\.jsonl$", p)
+        runs[int(m.group(1)) if m else 0] = load(p)
+    ranks = sorted(runs)
+    out = []
+    # data: ranks whose fingerprints are equal at every common step
+    steps = sorted(set.intersection(*[set(DATA[id(runs[r])]) for r in ranks])) if ranks else []
+    groups = {}
+    for r in ranks:
+        key = tuple(DATA[id(runs[r])][t] for t in steps)
+        groups.setdefault(key, []).append(r)
+    shared = [g for g in groups.values() if len(g) > 1]
+    if steps:
+        out.append("TELEMETRY_DATA steps=%d %s" % (len(steps), "shared=" + ";".join(",".join(map(str, g)) for g in shared)
+                                                   if shared else "distinct (every rank its own batches)"))
+    # replicas: tensors every rank has, not shards, compared with rank min(ranks)
+    first = None
+    ref = runs[ranks[0]] if ranks else {}
+    for e in events(*[runs[r] for r in ranks]) if ranks else []:
+        if e[1] == "act":
+            continue                     # activations differ by design (each rank its own batch)
+        for n in ref[e]:
+            if n.endswith("@shard") or not all(n in runs[r][e] for r in ranks):
+                continue
+            bad = [r for r in ranks[1:] if (rel(runs[r][e][n], ref[e][n]) or 0.0) > tol]
+            if bad:
+                first = (e, n, bad)
+                break
+        if first:
+            break
+    if first:
+        (t, k), n, bad = first
+        out.append("TELEMETRY_REPLICAS=DIVERGE step=%d kind=%s tensor=%s ranks=%s (vs rank %d)" % (
+            t, k, n, ",".join(map(str, bad)), ranks[0]))
+    elif ranks:
+        out.append("TELEMETRY_REPLICAS=AGREE ranks=%d" % len(ranks))
+    return out
 
 
 def hparam_diff(a, a2, r):
@@ -127,7 +177,11 @@ def rel(x, y):
     den = max(abs(x[1]), abs(y[1]), 1e-30)
     if not all(math.isfinite(v) for v in x + y):
         return float("inf")
-    return d / den
+    # the full tensors' norms bound the difference from below (| |a| - |b| | <= |a - b|) and see every element: a
+    # sparse gradient (an embedding's: only the batch's rows) can fall between the subsample's stride, so the
+    # projections alone read a x8 gradient as 0.18 (2026-12-16, FSDP2 rank 0)
+    nrel = abs(x[0] - y[0]) / max(abs(x[0]), abs(y[0]), 1e-30)
+    return max(d / den, nrel)
 
 
 def _median(v):
@@ -266,9 +320,10 @@ def calibrate(a, r):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    p.add_argument("--a", required=True)
+    p.add_argument("--replicas", nargs="+", metavar="FILE", help="one run's rank files: data sharing, replica agreement")
+    p.add_argument("--a")
     p.add_argument("--a2")
-    p.add_argument("--ref", required=True)
+    p.add_argument("--ref")
     p.add_argument("--floor", action="append", default=[], metavar="KIND=VALUE", help="override FLOOR[kind]")
     p.add_argument("--x", type=float, default=X)
     p.add_argument("--m", type=float, default=M)
@@ -280,6 +335,12 @@ def main(argv=None):
     p.add_argument("--steps", help="FROM-TO: judge only these steps (a lockstep window)")
     p.add_argument("--lockstep", action="store_true", help="a lockstep wave: LOCKSTEP_FLOOR (one step's numerics)")
     args = p.parse_args(argv)
+    if args.replicas:
+        for line in replicas(args.replicas):
+            print(line)
+        return 0
+    if not (args.a and args.ref):
+        p.error("--a and --ref (or --replicas)")
     a, r = load(args.a), load(args.ref)
     if args.steps:
         lo, _, hi = args.steps.partition("-")

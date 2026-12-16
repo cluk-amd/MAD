@@ -550,6 +550,8 @@ def _patch_torch(torch):
         import nd_train_tap
         nd_train_tap.patch_switches(torch)
         nd_train_tap.install_telemetry(torch)
+        import nd_collcheck
+        nd_collcheck.install(torch)
     if os.environ.get("ND_DIFF_TF32") == "0":
         m = torch.backends.cuda.matmul
         cls = type(m)
@@ -654,7 +656,7 @@ if _OUT or _REF:
 if _OUT or _REF or any(os.environ.get(k) for k in ("ND_SGLANG_DISABLE_CUDA_GRAPH", "ND_SGLANG_ATTENTION_BACKEND",
                                                    "ND_SGLANG_DTYPE")):
     _TARGETS["sglang.srt.entrypoints.engine"] = _patch_sglang_engine
-_TRAIN_ENV = ("ND_DIFF_AUTOCAST", "ND_DIFF_OPTIM", "ND_DIFF_DETERMINISTIC", "ND_DIFF_TELEMETRY")
+_TRAIN_ENV = ("ND_DIFF_AUTOCAST", "ND_DIFF_OPTIM", "ND_DIFF_DETERMINISTIC", "ND_DIFF_TELEMETRY", "ND_DIFF_COLLCHECK")
 if (_OUT or _REF or _FUNC or os.environ.get("ND_DIFF_TF32") == "0" or os.environ.get("ND_DIFF_SDPA")
         or any(os.environ.get(k) for k in _TRAIN_ENV)):
     _TARGETS["torch"] = _patch_torch

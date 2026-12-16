@@ -29,6 +29,15 @@ nd wait lockstep --max 240     # TELEMETRY_RESULT=..., MODCHECK_RESULT=... befor
   as a for-loop from the same state (`module=optim:<param> result=update` in `modcheck.txt`): a wrong foreach /
   fused optimizer. Turn it on when *Locate* says `phase=optim`, or the `optimizer` switch is the seeds wave's; each
   arm keeps its own optimizer settings when it loads REF's state.
+* **`COLLCHECK=1`** (several ranks): every all-reduce / reduce-scatter / all-gather in the window (FSDP2's included,
+  DDP's buckets through a comm hook) is checked from the ranks' random-sign projections -- linear, so a correct
+  SUM's output projection is the sum of the inputs' (`scripts/collcheck_compare.py`, per arm:
+  `COLLCHECK_RESULT=WRONG step=<t> seq=<s> op=<op> ranks=<r> rel=<..>` / `OK calls=<n>`). A WRONG on A and OK on REF
+  = the collective path A takes (protocol, algorithm, the transport) -> `step7-case-collective.md`; R3
+  (`collective_r3.py`) records one call in full for the replay.
+* Several ranks: each rank saves and loads its own state (`state_<t>.r<k>.pt`: local shards, the optimizer's
+  per-parameter state), REF runs first; the module check compares outputs and input gradients only for sharded
+  modules (a shard's gradient is reduced over ranks, not one call's); files per rank (`modcheck.r<k>.jsonl`).
 * Telemetry in lockstep is judged on the window only, with lockstep floors (`telemetry_compare.py --lockstep`:
   one step's numerics -- ~10 x tighter than free-running).
 

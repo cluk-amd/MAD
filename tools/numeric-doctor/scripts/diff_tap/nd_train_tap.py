@@ -12,7 +12,8 @@
 # step three records, in the order they happen:
 #   {"step": t, "kind": "act",   "v": {module: [l2, l2_sub, s1..sK]}}  output of every module that owns
 #                                                            parameters, summed over the step's calls (micro-batches)
-#   {"step": t, "kind": "grad",  "v": {param: [...]}}         each parameter's gradient, before optimizer.step
+#   {"step": t, "kind": "grad",  "v": {param: [...]}}         each parameter's gradient as backward wrote it (a
+#                                                            post-accumulate-grad hook: before any clipping)
 #   {"step": t, "kind": "param", "v": {param: [...]}}         each parameter, after optimizer.step
 #   {"step": t, "kind": "hparam", "h": {"g<i>.<key>": value}}   each param group's hyperparameters for the step
 # s_k = <x_sub, r_k>: x_sub = x at a fixed stride (<= 1M elements; l2_sub its norm), r_k K = ND_DIFF_TELEMETRY_K
@@ -20,7 +21,9 @@
 # sqrt(mean_k (s_k(A) - s_k(B))^2) / l2_sub estimates ||x_A - x_B|| / ||x|| between two runs without keeping a
 # copy of x (telemetry_compare.py). Names: the module tree found from the optimizer's parameters (a gc scan at
 # the first step); activations come from a global forward hook, keyed by module until then (step 0 included),
-# their signs seeded by class and shape. One host read per record. Rank 0 only (RANK / LOCAL_RANK); parameters must be plain tensors (FSDP / DTensor shards: not yet).
+# their signs seeded by class and shape. One host read per record. Every rank writes its own file
+# (telemetry.r<rank>.jsonl; rank 0 telemetry.jsonl); a DTensor (FSDP2 / TP) is summarised as this rank's local shard,
+# its name suffixed `@shard` (comparable across arms rank by rank, not across ranks).
 # ND_DIFF_TELEMETRY_ACT=0 drops the activation records (cost: K random-sign passes over every output).
 # LOCKSTEP (ND_DIFF_LOCKSTEP) and the MODULE CHECK (ND_DIFF_MODCHECK) ride on these hooks: nd_lockstep.py.
 import json
@@ -31,7 +34,9 @@ import nd_lockstep
 
 _K = int(os.environ.get("ND_DIFF_TELEMETRY_K", "4"))
 _CAP = 1 << 20                       # elements projected per tensor (a fixed-stride subsample above it)
-_T = {"step": 0, "names": None, "mods": None, "acc": {}, "hooks": False, "opt": None, "file": None}
+_MIN = int(os.environ.get("ND_DIFF_TELEMETRY_MIN", "256"))   # smaller tensors (local shards) are not recorded
+_T = {"step": 0, "names": None, "mods": None, "acc": {}, "hooks": False, "opt": None, "file": None, "gacc": {},
+      "early": False}
 
 
 def _say(msg):
@@ -98,11 +103,27 @@ def patch_te(mod):
 # ---- telemetry ---------------------------------------------------------------------------------------------
 
 
+def _pname(p):
+    n = _T["names"].get(id(p), "?")
+    pl = getattr(p, "placements", None)
+    return n + "@shard" if pl and any(type(x).__name__ == "Shard" for x in pl) else n
+
+
+def _tfile():
+    """telemetry.jsonl on rank 0 (and a single process), telemetry.r<rank>.jsonl on the others."""
+    r = int(os.environ.get("RANK", "0") or 0)
+    return "telemetry.jsonl" if r == 0 else "telemetry.r%d.jsonl" % r
+
+
 def _summ(torch, name, x):
     """[l2, l2_sub, s1..sK] as a float64 tensor on x's device (no host read). The projections run over a fixed
     stride subsample of <= _CAP (1M) elements (the stride depends on the size only: every run samples the same
     elements) -- K random-sign vectors over a 136M-element embedding or a 1.2G-element logits tensor would cost
     GBs; l2 is over the whole tensor."""
+    if hasattr(x, "to_local"):              # a DTensor (FSDP2 / TP): this rank's shard
+        x = x.to_local()
+    if x.numel() < _MIN:
+        return None                         # a few elements: projections estimate nothing (a 16-element bias shard)
     v = x.detach().reshape(-1)
     stride = max(1, -(-v.numel() // _CAP))
     vs = v[::stride].float()
@@ -119,11 +140,14 @@ def _summ(torch, name, x):
 def _write(torch, kind, items):
     if not items:
         return
+    items = {k: v for k, v in items.items() if v is not None}
+    if not items:
+        return
     names = list(items)
     vals = torch.stack([items[n].to("cpu") if items[n].device.type != "cpu" else items[n] for n in names]).tolist()
     if _T["file"] is None:
         os.makedirs(os.environ["ND_DIFF_OUT"], exist_ok=True)
-        _T["file"] = open(os.path.join(os.environ["ND_DIFF_OUT"], "telemetry.jsonl"), "a")
+        _T["file"] = open(os.path.join(os.environ["ND_DIFF_OUT"], _tfile()), "a")
     _T["file"].write(json.dumps({"step": _T["step"], "kind": kind, "v": dict(zip(names, vals))}) + "\n")
     _T["file"].flush()
 
@@ -171,6 +195,8 @@ def _act(mod, inp, out):
         return
     with torch.no_grad():
         s = _summ(torch, type(mod).__name__, x)           # seeded by class and shape: the same before naming
+        if s is None:
+            return
         a = _T["acc"].get(name)
         _T["acc"][name] = s if a is None else torch.cat([(a[:2] ** 2 + s[:2] ** 2).sqrt(), a[2:] + s[2:]])
 
@@ -201,6 +227,7 @@ def _pre(opt, args, kwargs):
     _guard(_hparams, opt)
     if not _on():
         _T["acc"] = {}
+        _T["gacc"] = {}
         _guard(nd_lockstep.check, torch, _T["step"], os.environ["ND_DIFF_OUT"])
         return
     with torch.no_grad():
@@ -209,14 +236,56 @@ def _pre(opt, args, kwargs):
         acc.pop(None, None)
         _write(torch, "act", acc)
         _T["acc"] = {}
-        g = {}
+        g = dict(_T["gacc"])                     # the hooked, pre-clip gradients; others as the optimizer sees them
+        _T["gacc"] = {}
         for grp in opt.param_groups:
             for p in grp["params"]:
                 if p.grad is not None:
-                    n = _T["names"].get(id(p), "?")
-                    g[n] = _summ(torch, n, p.grad)
+                    n = _pname(p)
+                    if n not in g:
+                        g[n] = _summ(torch, n, p.grad)
         _write(torch, "grad", g)
     _guard(nd_lockstep.check, torch, _T["step"], os.environ["ND_DIFF_OUT"])
+
+
+def _grad_hooks(torch, root):
+    """At the first forward call: every parameter of the model gets a post-accumulate-grad hook, so the telemetry
+    reads each gradient as backward wrote it -- BEFORE the script's clip_grad_norm_ (read in the optimizer's
+    pre-hook, a x8 gradient on one weight inflated the global norm, clipping shrank every gradient and the record
+    said GLOBAL instead of naming the weight, 2026-12-16). FSDP2 runs these hooks on the sharded gradient, after
+    the reduce-scatter."""
+    _T["early"] = True
+    n = 0
+    for name, p in root.named_parameters():
+        if not p.requires_grad:
+            continue
+        pl = getattr(p, "placements", None)
+        nm = name + ("@shard" if pl and any(type(x).__name__ == "Shard" for x in pl) else "")
+
+        def hook(par, _n=nm):
+            if _on() and par.grad is not None and not nd_lockstep.BUSY[0]:
+                with torch.no_grad():
+                    _T["gacc"][_n] = _summ(torch, _n, par.grad)
+        p.register_post_accumulate_grad_hook(hook)
+        n += 1
+    _say("telemetry: gradients read before clipping (%d parameters hooked)" % n)
+
+
+def _data(mod, args):
+    """The batch each step starts from, hashed (nd_collcheck.data_fingerprint): one record per step and rank."""
+    import torch
+    import nd_collcheck
+    if nd_lockstep.BUSY[0]:
+        return
+    if not _T.get("early"):
+        _grad_hooks(torch, mod)
+    rec = nd_collcheck.data_fingerprint(torch, args, _T["step"])
+    if rec is not None:
+        if _T["file"] is None:
+            os.makedirs(os.environ["ND_DIFF_OUT"], exist_ok=True)
+            _T["file"] = open(os.path.join(os.environ["ND_DIFF_OUT"], _tfile()), "a")
+        _T["file"].write(json.dumps(rec) + "\n")
+        _T["file"].flush()
 
 
 def _hparams(opt):
@@ -235,7 +304,7 @@ def _hparams(opt):
                 h["g%d.%s" % (gi, k)] = v
     if _T["file"] is None:
         os.makedirs(os.environ["ND_DIFF_OUT"], exist_ok=True)
-        _T["file"] = open(os.path.join(os.environ["ND_DIFF_OUT"], "telemetry.jsonl"), "a")
+        _T["file"] = open(os.path.join(os.environ["ND_DIFF_OUT"], _tfile()), "a")
     _T["file"].write(json.dumps({"step": _T["step"], "kind": "hparam", "h": h}) + "\n")
     _T["file"].flush()
 
@@ -250,7 +319,7 @@ def _post(opt, args, kwargs):
             pv = {}
             for grp in opt.param_groups:
                 for p in grp["params"]:
-                    n = _T["names"].get(id(p), "?")
+                    n = _pname(p)
                     pv[n] = _summ(torch, n, p)
             _write(torch, "param", pv)
     _T["step"] += 1
@@ -261,11 +330,10 @@ def _post(opt, args, kwargs):
 def install_telemetry(torch):
     if not os.environ.get("ND_DIFF_OUT") or not os.environ.get("ND_DIFF_TELEMETRY"):
         return
-    if os.environ.get("RANK", "0") != "0" or os.environ.get("LOCAL_RANK", "0") != "0":
-        return
     from torch.optim.optimizer import register_optimizer_step_post_hook, register_optimizer_step_pre_hook
     if os.environ.get("ND_DIFF_TELEMETRY_ACT", "1") != "0":
         torch.nn.modules.module.register_module_forward_hook(_act)
+    torch.nn.modules.module.register_module_forward_pre_hook(_data)
     register_optimizer_step_pre_hook(_pre)
     register_optimizer_step_post_hook(_post)
     nd_lockstep.set_step(0)

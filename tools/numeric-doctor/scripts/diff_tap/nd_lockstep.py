@@ -62,14 +62,31 @@ def in_window(t):
 # ---- lockstep ----------------------------------------------------------------------------------------------
 
 
+def _local(x):
+    """A DTensor's local shard (FSDP2 / TP), else the tensor itself."""
+    return x.to_local() if hasattr(x, "to_local") else x
+
+
+def _rank():
+    return int(os.environ.get("RANK", "0") or 0)
+
+
 def sync(torch, opt, t, params):
-    """At the start of step t (after optimizer step t-1): save (reference) or load (the others) its state."""
+    """At the start of step t (after optimizer step t-1): save (reference) or load (the others) its state -- every
+    rank its own file (state_<t>.r<rank>.pt; rank 0 keeps state_<t>.pt), local shards of DTensor parameters, the
+    optimizer's per-parameter state tensors (moments, step counts) copied one by one. Not load_state_dict: it also
+    replaces each group's hyperparameters and implementation flags with the saver's -- a for-loop reference made a
+    foreach arm for-loop and its learning rate the reference's, hiding exactly the optimizer and schedule faults
+    (2026-12-16) -- and it does not take local shards."""
     mode = os.environ.get("ND_DIFF_LOCKSTEP")
     if mode not in ("save", "load") or not in_window(t) or t == 0:
         return
-    path = os.path.join(os.environ["ND_DIFF_LOCKSTEP_DIR"], "state_%d.pt" % t)
+    r = _rank()
+    path = os.path.join(os.environ["ND_DIFF_LOCKSTEP_DIR"], "state_%d%s.pt" % (t, "" if r == 0 else ".r%d" % r))
     if mode == "save":
-        st = {"params": [p.detach().clone() for p in params], "opt": opt.state_dict(),
+        st = {"params": [_local(p).detach().clone() for p in params],
+              "state": [{k: (_local(v).detach().clone() if torch.is_tensor(v) else v)
+                         for k, v in opt.state.get(p, {}).items()} for p in params],
               "rng_cpu": torch.get_rng_state(),
               "rng_cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None}
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -83,19 +100,21 @@ def sync(torch, opt, t, params):
             raise RuntimeError("lockstep: %s did not appear (is the reference arm running with "
                                "ND_DIFF_LOCKSTEP=save?)" % path)
         time.sleep(2)
-    # to the CPU: the random-number states must stay CPU ByteTensors; copy_ and Optimizer.load_state_dict move
-    # the rest to each parameter's device
+    # to the CPU: the random-number states must stay CPU ByteTensors; copy_ moves the rest to each tensor's device
     st = torch.load(path, map_location="cpu", weights_only=False)
     with torch.no_grad():
-        for p, q in zip(params, st["params"]):
-            p.copy_(q)
-    # the reference's moments and step counts, but THIS arm's settings: load_state_dict also replaces each group's
-    # hyperparameters and implementation flags with the saver's -- a for-loop reference made a foreach arm for-loop
-    # and its learning rate the reference's, hiding exactly the optimizer and schedule faults (2026-12-16)
-    own = [{k: v for k, v in g.items() if k != "params"} for g in opt.param_groups]
-    opt.load_state_dict(st["opt"])
-    for g, o in zip(opt.param_groups, own):
-        g.update(o)
+        for p, q, sq in zip(params, st["params"], st["state"]):
+            _local(p).copy_(q)
+            mine = opt.state.setdefault(p, {})
+            for k, v in sq.items():
+                if torch.is_tensor(v):
+                    cur = mine.get(k)
+                    if torch.is_tensor(cur) and tuple(_local(cur).shape) == tuple(v.shape):
+                        _local(cur).copy_(v)
+                    else:
+                        mine[k] = v.to(_local(p).device) if v.dim() > 0 else v.clone()
+                else:
+                    mine[k] = v
     torch.set_rng_state(st["rng_cpu"])
     if st["rng_cuda"] is not None and torch.cuda.is_available():
         torch.cuda.set_rng_state_all(st["rng_cuda"])
@@ -118,6 +137,8 @@ def install_modcheck(torch, mods):
         m.register_forward_hook(lambda mod, inp, out, _n=name: _fwd(torch, _n, mod, inp, out))
         m.register_full_backward_hook(lambda mod, gi, go, _n=name: _bwd(_n, gi, go))
         for pn, p in m.named_parameters():   # the gradient as backward wrote it -- before the script clips it
+            if hasattr(p, "to_local"):
+                continue    # a sharded parameter's gradient is reduced over ranks: not one call's -- out / grad_in only
             p.register_post_accumulate_grad_hook(lambda par, _n=name, _pn=pn: _pgrad(_n, _pn, par))
     _say("module check on %s (window steps %d-%d)" % ([n for n, _ in picked] or "nothing: no module matches %r" % rx,
                                                        window()[0], window()[1] - 1))
@@ -189,9 +210,10 @@ def opt_pre(torch, opt, t, names):
     st = {}
     for gi, p in picked:
         s0 = opt.state.get(p, {})
-        st[id(p)] = {k: (v.detach().clone() if torch.is_tensor(v) else v) for k, v in s0.items()}
-    _O["snap"] = {"t": t, "params": [(gi, p, p.detach().clone(), p.grad.detach().clone(), st[id(p)]) for gi, p in picked],
-                  "names": names}
+        st[id(p)] = {k: (_local(v).detach().clone() if torch.is_tensor(v) else v) for k, v in s0.items()}
+    # local shards (FSDP2 / TP DTensors): an elementwise optimizer's update of a shard is the shard of the update
+    _O["snap"] = {"t": t, "params": [(gi, p, _local(p).detach().clone(), _local(p.grad).detach().clone(), st[id(p)])
+                                     for gi, p in picked], "names": names}
 
 
 def opt_post(torch, opt, out_dir):
@@ -218,7 +240,7 @@ def opt_post(torch, opt, out_dir):
             q.grad = g0.double()
             ref.step()
             d_ref = (q.detach() - p0.double()).reshape(-1)
-            d_act = (p.detach().double() - p0.double()).reshape(-1)
+            d_act = (_local(p).detach().double() - p0.double()).reshape(-1)
             e = d_act - d_ref
             den = d_ref.norm().item()
             rel = e.norm().item() / den if den > 0 else (0.0 if e.norm().item() == 0 else float("inf"))
@@ -329,7 +351,8 @@ def _ref64(torch, m, r):
 def _append(out_dir, recs):
     if _L["file"] is None:
         os.makedirs(out_dir, exist_ok=True)
-        _L["file"] = open(os.path.join(out_dir, "modcheck.jsonl"), "a")
+        r = _rank()               # every rank its own file (rank 0: modcheck.jsonl), as the telemetry
+        _L["file"] = open(os.path.join(out_dir, "modcheck.jsonl" if r == 0 else "modcheck.r%d.jsonl" % r), "a")
     for rc in recs:
         _L["file"].write(json.dumps(rc) + "\n")
     _L["file"].flush()
@@ -396,7 +419,7 @@ def _picklable(m):
 
 def _save_repro(torch, out_dir, name, m, r, ref, actual):
     safe = re.sub(r"[^\w.-]", "_", name)
-    path = os.path.join(out_dir, "modcheck_%s.pt" % safe)
+    path = os.path.join(out_dir, "modcheck_%s%s.pt" % (safe, "" if _rank() == 0 else ".r%d" % _rank()))
     import inspect
     try:
         mfile = inspect.getsourcefile(type(m))

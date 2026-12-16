@@ -30,6 +30,10 @@
 # short horizon. scripts/telemetry_compare.py names the first tensor and phase that leave REF: a
 # `TELEMETRY_RESULT=FIRST|GLOBAL|NONE_ABOVE ...` line before the last line.
 #
+# Several ranks per arm (GPUS_PER_RUN=8, CMD = torchrun ...): every rank writes its own telemetry; the comparison runs per
+# rank (TELEMETRY_RESULT[rank k]), plus each arm's data sharing / replica agreement (telemetry_compare.py --replicas);
+# COLLCHECK=1 checks every collective in the window from the ranks' records (collcheck_compare.py: COLLCHECK_RESULT).
+#
 # Lockstep (LOCKSTEP=1 [LOCKSTEP_FROM=1 LOCKSTEP_STEPS=3] [MODCHECK=<regex> MODCHECK_MAX=2] [OPTCHECK=1], with TELEMETRY and
 # ARMS='A A2 REF', step4-lockstep.md): REF saves the state each window step starts from, A and A2 load it --
 # telemetry judged on the window only; MODCHECK: the matching modules' calls recomputed in float64
@@ -91,6 +95,12 @@ if [ "${SEEDS:-0}" -ge 2 ] 2>/dev/null; then
   done
   ARMLINES=("${seeded[@]}")
 fi
+# lockstep: REF writes the states the others load -- it runs first (several-GPU arms run one after the other)
+if [ "${LOCKSTEP:-0}" = 1 ]; then
+  ref=(); rest=()
+  for l in "${ARMLINES[@]}"; do case ${l%%|*} in REF|REF.s*) ref+=("$l") ;; *) rest+=("$l") ;; esac; done
+  ARMLINES=("${ref[@]}" "${rest[@]}")
+fi
 NG=$(nd_ngpus); SLOTS=$((NG / GPR)); [ "$SLOTS" -ge 1 ] || nd_die "GPUS_PER_RUN=$GPR > $NG GPUs on this node"
 echo "diff wave: framework=$FW arms=${#ARMLINES[@]} gpus_per_run=$GPR slots=$SLOTS out=$OUT${MODULES:+ modules=$MODULES}"
 for l in "${ARMLINES[@]}"; do echo "  arm ${l%%|*}: ${l#*|}"; done
@@ -102,6 +112,8 @@ run_arm() { # run_arm <line> <gpu list>
   [ -n "${TAP:-}" ] && envs+=(--env "ND_DIFF_TAP=$TAP")
   [ -n "${FUNC:-}" ] && envs+=(--env "ND_DIFF_FUNC=$FUNC")
   [ -n "${TELEMETRY:-}" ] && envs+=(--env "ND_DIFF_TELEMETRY=$TELEMETRY")
+  [ "${COLLCHECK:-0}" = 1 ] && envs+=(--env ND_DIFF_COLLCHECK=1 --env "ND_DIFF_LOCKSTEP_FROM=${LOCKSTEP_FROM:-1}" \
+                                     --env "ND_DIFF_LOCKSTEP_STEPS=${LOCKSTEP_STEPS:-3}")
   if [ "${LOCKSTEP:-0}" = 1 ]; then   # REF writes each window step's starting state, the other arms load it
     envs+=(--env "ND_DIFF_LOCKSTEP=$([ "$arm" = REF ] && echo save || echo load)"
            --env "ND_DIFF_LOCKSTEP_DIR=$(rt_path "$OUT/lockstep")"
@@ -186,11 +198,29 @@ for f in "$OUT/A/outputs.jsonl" "$OUT/REF/outputs.jsonl"; do
 done
 "$PY" "$ND_REPO_HOST/scripts/output_diff.py" "${args[@]}" | tee "$OUT/diff.txt"
 if [ -n "${TELEMETRY:-}" ] && [ -s "$OUT/A/telemetry.jsonl" ] && [ -s "$OUT/REF/telemetry.jsonl" ]; then
-  targs=(--a "$OUT/A/telemetry.jsonl" --ref "$OUT/REF/telemetry.jsonl" --json "$OUT/telemetry.json")
-  [ -s "$OUT/A2/telemetry.jsonl" ] && targs+=(--a2 "$OUT/A2/telemetry.jsonl")
-  [ "${LOCKSTEP:-0}" = 1 ] && targs+=(--lockstep --steps "${LOCKSTEP_FROM:-1}-$(( ${LOCKSTEP_FROM:-1} + ${LOCKSTEP_STEPS:-3} - 1 ))")
-  "$PY" "$ND_REPO_HOST/scripts/telemetry_compare.py" "${targs[@]}" | tee "$OUT/telemetry.txt"
+  : > "$OUT/telemetry.txt"
+  # one comparison per rank (telemetry.jsonl = rank 0, telemetry.r<k>.jsonl): A's rank k against REF's rank k
+  for fa in "$OUT"/A/telemetry.jsonl "$OUT"/A/telemetry.r*.jsonl; do
+    [ -s "$fa" ] || continue
+    f=$(basename -- "$fa"); [ -s "$OUT/REF/$f" ] || continue
+    rk=$(sed -n 's/^telemetry\.r\([0-9]*\)\.jsonl$/\1/p' <<<"$f"); rk=${rk:-0}
+    targs=(--a "$fa" --ref "$OUT/REF/$f" --json "$OUT/telemetry.r$rk.json")
+    [ -s "$OUT/A2/$f" ] && targs+=(--a2 "$OUT/A2/$f")
+    [ "${LOCKSTEP:-0}" = 1 ] && targs+=(--lockstep --steps "${LOCKSTEP_FROM:-1}-$(( ${LOCKSTEP_FROM:-1} + ${LOCKSTEP_STEPS:-3} - 1 ))")
+    "$PY" "$ND_REPO_HOST/scripts/telemetry_compare.py" "${targs[@]}" | sed "s/^TELEMETRY_RESULT=/TELEMETRY_RESULT[rank $rk]=/" >> "$OUT/telemetry.txt"
+  done
+  # several ranks: also each arm's own data sharing and replica agreement
+  for d in "$OUT"/A "$OUT"/REF; do
+    n=$(ls "$d"/telemetry*.jsonl 2>/dev/null | wc -l)
+    [ "$n" -gt 1 ] && "$PY" "$ND_REPO_HOST/scripts/telemetry_compare.py" --replicas "$d"/telemetry*.jsonl |
+      sed "s/^/[$(basename -- "$d")] /" >> "$OUT/telemetry.txt"
+  done
+  cat "$OUT/telemetry.txt"
 fi
+for d in "$OUT"/A "$OUT"/REF "$OUT"/A2; do      # the collective check (ND_DIFF_COLLCHECK): per arm, no comparison needed
+  ls "$d"/collcheck*.jsonl >/dev/null 2>&1 &&
+    "$PY" "$ND_REPO_HOST/scripts/collcheck_compare.py" "$d" | sed "s/^/[$(basename -- "$d")] /" | tee -a "$OUT/collcheck.txt"
+done
 if [ -s "$OUT/A/modcheck.jsonl" ] && [ -s "$OUT/REF/modcheck.jsonl" ]; then   # module check and optimizer check
   "$PY" "$ND_REPO_HOST/scripts/modcheck_compare.py" --a "$OUT/A/modcheck.jsonl" --ref "$OUT/REF/modcheck.jsonl" \
     | tee "$OUT/modcheck.txt"
