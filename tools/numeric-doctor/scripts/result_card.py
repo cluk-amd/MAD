@@ -451,7 +451,7 @@ def main():
             continue
         out = []
         for v in vals:
-            m = re.match(r"\s*(?:[\w.~/-]*/)?([\w.-]+\.py:\w+)\b(.*)$", v) if isinstance(v, str) else None
+            m = re.match(r"\s*(?:[\w.~/-]*/)?([\w.-]+\.py:[\w.]+)\b(.*)$", v) if isinstance(v, str) else None
             nv = m.group(1) if m else v
             if nv != v:
                 fixed.append("%s -> %s" % (v, nv))

@@ -50,7 +50,7 @@ def wave_lines(wave, arm, curve=None):
 def spell(x):
     """The card's spelling: a source edit as `file.py:function` (no directory, no prose after it); anything else as
     given (2026-12-17: `examples/.../finetune.py:main -- wrap ...` scored DIFFERENT against `finetune.py:main`)."""
-    m = re.search(r"([\w.-]+\.py):(\w+)", x)
+    m = re.search(r"([\w.-]+\.py):([\w.]+)", x)
     return "%s:%s" % (os.path.basename(m.group(1)), m.group(2)) if m else x.strip()
 
 
@@ -80,7 +80,7 @@ def main(argv=None):
     p.add_argument("--evidence", action="append", default=[])
     a = p.parse_args(argv)
     a.source, a.change, a.alt = [spell(x) for x in a.source], [spell(x) for x in a.change], [spell(x) for x in a.alt]
-    if a.fix_kind != "source_patch" and a.change and all(re.match(r"[\w.-]+\.py:\w+$", c) for c in a.change):
+    if a.fix_kind != "source_patch" and a.change and all(re.match(r"[\w.-]+\.py:[\w.]+$", c) for c in a.change):
         # the change is an edit of the code: a source patch, whatever the flag that also avoids it (2026-12-17: a
         # run called `finetune_fsdp.py:scale_tied_grad` a config_change)
         print("  fix kind: %s -> source_patch (the change is file.py:function)" % a.fix_kind)
