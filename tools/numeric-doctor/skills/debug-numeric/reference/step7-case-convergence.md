@@ -34,3 +34,20 @@ The fix's validation is the convergence path's (`step2-converge.md` *Into the la
 optimizer replay `CLEAN`) and the model (A with the fix vs REF, k seeds, `<HORIZON>` steps: `SAME`). A config or
 formula fix is a source / config change (`fix.kind` `config_change` / `source_patch`); an optimizer or kernel fault
 also gets the switch as a workaround (`library_env`).
+
+**Every candidate in one job each -- never one wave per candidate** (2026-12-17: four fix waves in a row, 37 min of
+a 108-min run). List the candidates first (the switch the seeds wave named, the library's own variables for the
+kernel family, a pin of the faulty kernel to a sibling, a code change), then:
+
+* **the reproducer, one job**: a loop over the candidates in one `exec.sh`, each its own process (a variable read at
+  start-up -- `GPU_MAX_HW_QUEUES`, `HIPBLASLT_*` -- needs its own), the same `--contend` / `--iters`:
+  `for c in 'A=' 'hwq=GPU_MAX_HW_QUEUES=1' ...; do env ${c#*=} python3 $ND_REPO/scripts/modcheck_replay.py <capsule>
+  --contend side-stream --iters 300 | sed "s/^/[${c%%=*}] /" | tail -1; done` -- `bad=` per candidate, stock first;
+* **the model, one seeds wave**: `ARMS='A REF'` + `ENV_ARMS='<name>=<VAR=V ...>;...'` (variables),
+  `ARGS_ARMS` (flags), `CMD_ARMS` (a patched copy) -- every candidate an arm, `curve_compare` names those that close
+  the gap (`CONVERGE_ARM name=<c> ... vs_a=DIVERGE`), k seeds, `<HORIZON>` steps.
+
+Ship the best one that closes both (fewest side effects: a narrow pin over a global variable over an image change;
+say what the others cost -- a slower path, a less accurate library). `step8-fix.md` is needed only to build a
+patched library or kernel (`fix.kind` `source_patch` / `binary_patch` of a library); a variable, pin or config fix
+is packaged with `make_fix_validate.py` as its header says.

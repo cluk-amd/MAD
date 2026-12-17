@@ -11,7 +11,7 @@
 #   [FRAMEWORK=auto|vllm|sglang|torch] [ONLY=a,b] [DROP=a,b] [EXTRA=fp32] [SETS='VAR=VALUE ...'] \
 #   [GPUS_PER_RUN=1] [ARMS='A A2 REF ...'] [DTYPE=bfloat16] [TAP=gen,step|fwd] [FUNC=[module:]name] \
 #   [SEEDS=3 [PAIRED=1] [CURVES=tap|log] [LOGRE='loss=<regex>']] [REF_ARGS='--precision bf16' [REF_PLAIN=1]] \
-#   [ARGS_ARMS='<name>=<args>;...'] [CMD_ARMS='<name>=<command>;...'] \
+#   [ARGS_ARMS='<name>=<args>;...'] [CMD_ARMS='<name>=<command>;...'] [ENV_ARMS='<name>=<VAR=V ...>;...'] \
 #     ND_ENV=<ARTIFACT_DIR>/env.sh scripts/nd submit --name diff --gpus 8 --exclusive -- diff_wave.sh
 #
 # The inputs must be the same in every run (fixed seed, fixed data order): output_diff says INPUTS_DIFFER
@@ -94,6 +94,16 @@ if [ -n "${CMD_ARMS:-}" ]; then
   for x in "${_ca[@]}"; do
     [ -n "$x" ] || continue
     CMDARM[flip_${x%%=*}]=${x#*=}; ARMLINES+=("flip_${x%%=*}|")
+  done
+fi
+# environment arms (ENV_ARMS='<name>=<VAR=VALUE ...>;...'): flip_<name> = A with those variables set -- step 8's fix
+# candidates (a library variable, a workaround) side by side in ONE wave instead of one wave each (2026-12-17: four
+# sequential fix waves, 37 min)
+if [ -n "${ENV_ARMS:-}" ]; then
+  IFS=';' read -r -a _ea <<< "$ENV_ARMS"
+  for x in "${_ea[@]}"; do
+    [ -n "$x" ] || continue
+    ARMLINES+=("flip_${x%%=*}|${x#*=}")
   done
 fi
 # a reference that is a script argument (step1-converge.md `config:`, e.g. --precision bf16): REF_ARGS is appended to

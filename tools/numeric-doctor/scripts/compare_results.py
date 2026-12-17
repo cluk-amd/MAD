@@ -95,6 +95,19 @@ def _fn(qual):
     return ".".join(x.lstrip("_") for x in qual.split("."))
 
 
+def unify_env(a, b):
+    """An env entry written as the bare variable (`TORCH_BLAS_PREFER_HIPBLASLT`: the condition is the variable's
+    setting, whatever value) matches the other side's `VAR=VALUE` for that variable (2026-12-17: a card's bare name
+    against a run's `=1` scored DIFFERENT)."""
+    a, b = list(a or []), list(b or [])
+    for x, y in ((a, b), (b, a)):
+        full = {str(v).split("=", 1)[0]: v for v in y if isinstance(v, str) and "=" in v}
+        for i, v in enumerate(x):
+            if isinstance(v, str) and "=" not in v and v in full:
+                x[i] = full[v]
+    return a, b
+
+
 def unify_paths(a, b):
     """`file:Class.function` entries that differ only by how much of the path is written are one site:
     `ops.py:decode_fwd` == `lib/ops.py:decode_fwd` (a path suffix on a `/` boundary, same
@@ -214,6 +227,9 @@ def compare(A, B):
     row("root_cause", "location.kernel", cmp_kernel(la.get("kernel"), lb.get("kernel")), la.get("kernel"), lb.get("kernel"))
     for k in ("sites", "env", "source", "config"):
         if la.get(k) or lb.get(k):
+            if k == "env":
+                la, lb = dict(la), dict(lb)
+                la["env"], lb["env"] = unify_env(la.get("env"), lb.get("env"))
             v, note = cmp_set(la.get(k), lb.get(k))
             if v == "DIFFERENT":
                 # An expected card can accept other spellings of the faulty code's location under
