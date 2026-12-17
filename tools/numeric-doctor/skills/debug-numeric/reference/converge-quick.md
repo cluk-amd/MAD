@@ -72,7 +72,9 @@ probed step is recomputed in float64 in the run (`OP_PROBE op=... shapes=... rel
 <WRONG|ok>`, `OP_PROBE_RESULT=WRONG|CLEAN`; `rows_off` = whole rows wrong: a store or a bound, not rounding). A
 fault that needs contention may not fire in that one step; the module replay's `--contend` is its test.
 
-Module names are the model's (`named_modules()`: read them from the script's class; a wrapper prefix such as
+Any module of the model can be probed (a container without parameters of its own too); a class defined in the
+training script replays from `<dir>/model_src/` (the probe copies the run's files there; the script's set-up runs
+under the run's own command line, never its loop). Module names are the model's (`named_modules()`: read them from the script's class; a wrapper prefix such as
 `_orig_mod.` / `module.` is part of the name). `NO_CAPSULES`: nothing matched or the run ended before
 `PROBE_FROM` (2) -- fix the regex / steps, once.
 
@@ -98,6 +100,7 @@ result lines. `$LG end step2`.
 | seeds `DIVERGE switch=<suspect>` (its `CONVERGE_ARM` not `DIVERGE`, `vs_a=DIVERGE`) | that line / setting | the short finish below |
 | seeds `DIVERGE switch=<a catalogue switch>`, a `config:` REF that is one environment value, probe `CLEAN` | that setting | the short finish with `--component model_config --verdict none --fix-kind config_change --change VAR=VALUE` |
 | probe `WRONG module=<m> gated=no` | `<m>`'s kernel computes wrong on every call | its capsule is the reproducer (`<ARTIFACT_DIR>/diff/<job>/A/modcheck_<m>.pt`); the kernel case: a GEMM (`step7-case-gemm.md`), a compiled / Triton kernel (`step7-case-compiled.md`), a library recipe (TE, aiter): its source; then step 8 (`step7-case-convergence.md` *Step 8*: every candidate in one job) |
+| probe `WRONG module=<m> gated=dynamic` (or `dynamic+contention`) | `<m>`'s compiled kernel is wrong only as training compiles it -- with dynamic shapes (a shape that changed: a warm-up, a variable length) -- the replay's static compile is another kernel | the compiled-kernel case (`step7-case-compiled.md`), every replay `--dynamic`; `fixed_by=` are the first fix candidates |
 | probe `WRONG module=<m> gated=contention` | a race in `<m>`'s kernel, needing concurrent GPU work | as above, the replay always `--contend`; a GEMM: the solution sweep, then the patch sweep's barrier mutators (`step7-recipe-sweep.md`); `fixed_by=` are the first fix candidates |
 | `OP_PROBE_RESULT=WRONG op=<op> shapes=<..>` | that library call computes wrong (`rows_off` > 0: rows never written or written wrong -- a store / bound fault) | the op's library: a GEMM -> `step7-case-gemm.md` (which solution: the solution sweep); then step 8 |
 | no hypothesis survives (probe `CLEAN`, no suspect closes the gap, or `CONVERGE_NONDETERMINISTIC` unexplained) | not where you looked | **the survey** below -- measurements that make new hypotheses |

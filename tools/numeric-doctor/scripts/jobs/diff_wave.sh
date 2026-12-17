@@ -44,7 +44,9 @@
 # PROBE_CONTEND mode (default "none side-stream"), PROBE_ITERS iterations (100), and once per PROBE_ENV variant
 # ('<name>=<VAR=V ...>;...': REF's environment, a workaround) -- one table, no REF run, no lockstep:
 #   MODULE_PROBE module=<m> variant=<stock|name> contend=<c> MODCHECK_REPLAY_RESULT=<WRONG|CLEAN> bad=<k>/<N> ...
-#   MODULE_PROBE_RESULT=WRONG module=<m> gated=<no|contention> [fixed_by=<variant,..>] | CLEAN modules=<n> | NO_CAPSULES
+#   MODULE_PROBE_RESULT=WRONG module=<m> gated=<no|contention|dynamic|dynamic+contention> [fixed_by=<variant,..>]
+#     | CLEAN modules=<n> | NO_CAPSULES   (variant `dynamic`: A's replay compiled with dynamic shapes, PROBE_DYNAMIC=1;
+#     the fix variants run with --dynamic too -- a no-op for a module that compiles nothing)
 #
 # PROBE_OPS=<regex on aten op names, e.g. 'aten\.(mm|addmm|bmm)'> adds the op check (scripts/diff_tap/nd_opcheck.py):
 # GEMM-family calls OUTSIDE any module (a loss, a custom autograd.Function) recomputed in float64 in the run --
@@ -235,17 +237,27 @@ PYEOF
   fi
   [ "${#CAPS[@]}" -gt 0 ] || [ -s "$OUT/A/opcheck.jsonl" ] || { echo "MODULE_PROBE_RESULT=NO_CAPSULES dir=$OUT  (no module matched PROBE='$PROBE' at step"\
     "${PROBE_FROM:-2}, or the run ended first -- read $OUT/A.log: '[diff-tap] module check on ...')"; exit 0; }
+  # a module class defined in the training script pickles as __main__.<Class>: the replay loads it from
+  # <OUT>/model_src/ (modcheck_replay.py _model_src) -- the run's own .py files (CMD's, and their same-dir imports)
+  mkdir -p "$OUT/model_src"
+  # shellcheck disable=SC2086
+  "$PY" -c 'import sys; sys.path.insert(0, sys.argv[1] + "/scripts"); import source_suspects as s
+print("\n".join(s.files_of(sys.argv[2:], sys.argv[1])))' "$ND_REPO_HOST" $CMD 2>/dev/null |
+    while read -r f; do [ -f "$f" ] && cp "$f" "$OUT/model_src/"; done
   variants=("stock|")
+  # a compiled module recompiled with dynamic shapes in training (shapes that change: a warm-up) runs another kernel
+  # than a replay's static compile: the same replay with --dynamic (PROBE_DYNAMIC=0: off)
+  [ "${PROBE_DYNAMIC:-1}" = 1 ] && variants+=("dynamic|ND_REPLAY_DYNAMIC=1")
   if [ -n "${PROBE_ENV:-}" ]; then IFS=';' read -r -a _pe <<< "$PROBE_ENV"; for x in "${_pe[@]}"; do [ -n "$x" ] && n_=${x%%=*} && variants+=("${n_//_/-}|${x#*=}"); done; fi
   k=0
   for cap in "${CAPS[@]}"; do
     m=$(basename "$cap" .pt); m=${m#modcheck_}
     for v in "${variants[@]}"; do
       for c in ${PROBE_CONTEND:-none side-stream}; do
-        [ "${v%%|*}" != stock ] && [ "$c" = none ] && [ "${PROBE_CONTEND:-none side-stream}" != none ] && continue
+        case ${v%%|*} in stock|dynamic) ;; *) [ "$c" = none ] && [ "${PROBE_CONTEND:-none side-stream}" != none ] && continue ;; esac
         f="$OUT/probe_${m}_${v%%|*}_$c.log"; g=$(( k % NG )); k=$((k + 1))
         ( "$ND" run --gpus "$g" --name "nd-probe-${SLURM_JOB_ID:-$$}-$k" --env "PYTHONPATH=$TAP_PP" -- \
-            "${v#*|} python3 \$ND_REPO/scripts/modcheck_replay.py $(rt_path "$cap") --contend $c --iters ${PROBE_ITERS:-100}" \
+            "${v#*|} python3 \$ND_REPO/scripts/modcheck_replay.py $(rt_path "$cap") --contend $c --iters ${PROBE_ITERS:-100}$([ "${v%%|*}" != stock ] && [ "${PROBE_DYNAMIC:-1}" = 1 ] && echo ' --dynamic')" \
             > "$f" 2>&1 ) &
         [ $(( k % NG )) -eq 0 ] && wait
       done
@@ -269,13 +281,21 @@ def verdict(line):
     return v.group(1) if v else "ERROR"
 wrong = []
 for mod in sorted({r[0] for r in rows}):
-    st = {r[2]: verdict(r[3]) for r in rows if r[0] == mod and r[1] == "stock"}
+    base = ("stock", "dynamic")          # A as it is: the replay's static compile, and the dynamic one training uses
+    st = {(r[1], r[2]): verdict(r[3]) for r in rows if r[0] == mod and r[1] in base}
     if "WRONG" not in st.values():
         continue
-    gated = "no" if st.get("none") == "WRONG" else "contention"
-    bad_modes = {c for c, v in st.items() if v == "WRONG"}
-    fixed = sorted({r[1] for r in rows if r[0] == mod and r[1] != "stock" and r[2] in bad_modes and verdict(r[3]) == "CLEAN"})
-    nbad = max([int(b) for r in rows if r[0] == mod and r[1] == "stock" for b in re.findall(r"bad=(\d+)/", r[3])] or [0])
+    if st.get(("stock", "none")) == "WRONG":
+        gated = "no"
+    elif "WRONG" in (st.get(("stock", c)) for c in ("side-stream", "process")):
+        gated = "contention"
+    elif st.get(("dynamic", "none")) == "WRONG":
+        gated = "dynamic"
+    else:
+        gated = "dynamic+contention"
+    bad_modes = {c for (v, c), x in st.items() if x == "WRONG"}
+    fixed = sorted({r[1] for r in rows if r[0] == mod and r[1] not in base and r[2] in bad_modes and verdict(r[3]) == "CLEAN"})
+    nbad = max([int(b) for r in rows if r[0] == mod and r[1] in base for b in re.findall(r"bad=(\d+)/", r[3])] or [0])
     wrong.append((mod, gated, fixed, nbad))
 wrong.sort(key=lambda w: (w[1] != "no", -w[3]))       # wrong alone first, then the most bad iterations
 if not rows:
@@ -284,7 +304,7 @@ elif wrong:
     mod, gated, fixed, _ = wrong[0]
     print("MODULE_PROBE_RESULT=WRONG module=%s gated=%s%s modules_wrong=%d" % (
         mod, gated, " fixed_by=" + ",".join(fixed) if fixed else "", len(wrong)))
-elif rows and all(verdict(r[3]) == "CLEAN" for r in rows if r[1] == "stock"):
+elif rows and all(verdict(r[3]) == "CLEAN" for r in rows if r[1] in ("stock", "dynamic")):
     print("MODULE_PROBE_RESULT=CLEAN modules=%d  (every probed module computes right against float64, alone and "
           "contended: the cause is not in these modules' kernels -- a formula, a setting, data, or another module)"
           % len({r[0] for r in rows}))

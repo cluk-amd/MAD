@@ -212,7 +212,7 @@ def install_modcheck(torch, mods):
                 # placeholder (main_grad accumulates the micro-batches) -- out / grad_in only
                 continue
             p.register_post_accumulate_grad_hook(lambda par, _n=name, _pn=pn: _pgrad(_n, _pn, par))
-    _say("module check on %s (window steps %d-%d)" % ([n for n, _ in picked] or "nothing: no module matches %r" % rx,
+    _say("module check on %s (window steps %d-%d)" % ([n for n, _ in picked] or "nothing: no module matches '%s'" % rx,
                                                        window()[0], window()[1] - 1))
 
 
@@ -586,4 +586,11 @@ def _save_repro(torch, out_dir, name, m, r, ref, actual):
                 "te_recipe": r.get("te_recipe"),
                 "device": r["autocast"][2], "ref64": {k: v.cpu() for k, v in ref.items()},
                 "actual": {k: v.cpu() for k, v in actual.items()}, "calls": r["calls"]}, path, pickle_module=pm)
+    try:   # the run's command line: a replay re-runs the script's set-up (globals its forward reads) under it
+        import json as _json
+        import sys as _sys
+        with open(path + ".argv", "w") as f:
+            _json.dump(list(_sys.argv), f)
+    except Exception:                                         # noqa: BLE001
+        pass
     _say("module check: reproducer %s" % path)

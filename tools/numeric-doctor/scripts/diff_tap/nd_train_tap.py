@@ -195,6 +195,7 @@ def _discover(torch, opt):
             for n, p in top.named_parameters():
                 names.setdefault(id(p), pre + n)
             for n, m in top.named_modules():
+                _T.setdefault("all_mods", {}).setdefault(id(m), ((pre + n) or type(m).__name__, m))
                 if id(m) not in mods and any(True for _ in m.parameters(recurse=False)):
                     mods[id(m)] = ((pre + n) or type(m).__name__, m)
         if not tops:                                          # a Megatron optimizer the prepare_grads patch missed
@@ -219,7 +220,9 @@ def _discover(torch, opt):
 def _announce(torch):
     """Once, at the first step's first optimizer: the module check's hooks and the discovery's line."""
     _T["announced"] = True
-    nd_lockstep.install_modcheck(torch, _T["mods"] or {})
+    # the module check may name any module -- a container without parameters of its own too (an attention block
+    # whose weights sit in child Linears, 2026-12-17: unprobeable before); telemetry keeps the parameter holders
+    nd_lockstep.install_modcheck(torch, _T.get("all_mods") or _T["mods"] or {})
     _say("telemetry: %d parameters, %d modules with parameters%s%s" % (
         sum(len(g["params"]) for o in _T["opts"] for g in o.param_groups), len(_T["mods"] or {}),
         " (%d Megatron optimizer(s), %d inner)" % (len(_T["mseen"]), len(_T["mopt"])) if _T["mseen"] else "",
@@ -251,6 +254,7 @@ def _mdiscover(torch, mo):
         for n, p in ch.named_parameters():
             pname.setdefault(id(p), pre + _strip(n))
         for n, m in ch.named_modules():
+            _T.setdefault("all_mods", {}).setdefault(id(m), ((pre + _strip(n)) or type(m).__name__, m))
             if id(m) not in mods and any(True for _ in m.parameters(recurse=False)):
                 mods[id(m)] = ((pre + _strip(n)) or type(m).__name__, m)
     shard = hasattr(mo, "shard_fp32_from_float16_groups")      # DistributedOptimizer: main params are shards

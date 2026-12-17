@@ -57,19 +57,60 @@ FLOORS = {"bfloat16": 0.02, "float16": 0.005}
 LOAD_ELEMS = 64 << 20
 
 
+def _setup_nodes(tree):
+    """The top-level statements a forward may need: imports, definitions and assignments (args, a compiled
+    function, a config dict) -- never a loop, a bare call or a __main__ block (a script without a main guard would
+    train)."""
+    import ast
+    keep = (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Assign, ast.AnnAssign)
+    out = []
+    for n in tree.body:
+        if isinstance(n, keep):
+            out.append(n)
+        elif isinstance(n, ast.Expr) and isinstance(n.value, ast.Call) and isinstance(n.value.func, ast.Attribute):
+            # a method call configures an object the script made (`p.add_argument(...)`, `torch.manual_seed(...)`);
+            # a call of a plain name (`main()`, `train()`) is the run itself: skipped
+            out.append(n)
+    return out
+
+
 def _model_src(capsule):
-    """A module class defined in the training script pickles as __main__.<Class>: a package ships that file as
-    model_src/<file>.py beside capsule/ -- load it and give __main__ its names, so the capsule unpickles."""
+    """A module class defined in the training script pickles as __main__.<Class>: its file is model_src/<file>.py
+    beside capsule/ (a package) or beside the capsule's dir (a probe). Its set-up statements run one by one under
+    the run's own command line (<capsule>.argv), each failure skipped, and __main__ gets its names -- so the capsule
+    unpickles and the forward finds the globals it reads (2026-12-17: `args.attn`, a compiled `flex`)."""
+    import ast
     import glob
-    import importlib.util
+    import json
+    import types
     import __main__
     d = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(capsule))), "model_src")
+    try:
+        argv = json.load(open(capsule + ".argv"))
+    except (OSError, ValueError):
+        argv = None
     for f in sorted(glob.glob(os.path.join(d, "*.py"))):
-        spec = importlib.util.spec_from_file_location("nd_model_src_" + os.path.basename(f)[:-3], f)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)          # imported under its own name: its `if __name__ == "__main__"` stays off
+        try:
+            tree = ast.parse(open(f).read(), f)
+        except SyntaxError:
+            continue
+        mod = types.ModuleType("nd_model_src_" + os.path.basename(f)[:-3])
+        mod.__file__ = f
+        sys.modules[mod.__name__] = mod       # torch.compile re-imports a function's module by name
+        saved = sys.argv
+        sys.argv = [f] + (list(argv[1:]) if argv else [])
+        sys.path.insert(0, d)
+        try:
+            for node in _setup_nodes(tree):
+                try:
+                    exec(compile(ast.Module(body=[node], type_ignores=[]), f, "exec"), mod.__dict__)
+                except (Exception, SystemExit):           # noqa: BLE001 -- a step that needs the data / the loop
+                    pass
+        finally:
+            sys.argv = saved
+            sys.path.remove(d)
         for k, v in vars(mod).items():
-            if isinstance(v, type) and not hasattr(__main__, k):
+            if not k.startswith("__") and not hasattr(__main__, k):
                 setattr(__main__, k, v)
 
 
@@ -120,7 +161,16 @@ def apply_switches(torch, rec, applied):
 def prepare(torch, rec, dev):
     """The call's module, inputs and grad_output on the device, once (not per iteration)."""
     m = rec["module"].to(dev)
-    ins = [x.to(dev) if torch.is_tensor(x) else x for x in rec["inputs"]]
+    def _dev(x):
+        if torch.is_tensor(x):
+            return x.to(dev)
+        if hasattr(x, "to") and callable(x.to) and not isinstance(x, type):
+            try:                     # an object holding tensors -- a BlockMask (flex attention), a packed batch
+                return x.to(dev)
+            except Exception:        # noqa: BLE001
+                return x
+        return x
+    ins = [_dev(x) for x in rec["inputs"]]
     if not rec["autocast"][0]:
         # autocast off (ND_DIFF_AUTOCAST=0): floating inputs in the module's dtype, as the model run would feed them
         pdt = next((p.dtype for p in m.parameters() if p.is_floating_point()), None)
@@ -336,6 +386,10 @@ def main(argv=None):
                    "run's autocast dtype: bf16 0.02, else 0.005)")
     p.add_argument("--ref-rel", type=float, help="the worst result's rel in a replay in the good configuration: "
                    "the floor becomes --ratio x this")
+    p.add_argument("--dynamic", action="store_true",
+                   help="torch.compile with dynamic shapes from the first call (a training run recompiles dynamic once "
+                        "its shapes change -- a sequence-length warm-up -- and the replay's static kernel is another "
+                        "kernel)")
     p.add_argument("--contend", choices=("none", "side-stream", "process"),
                    default=os.environ.get("ND_MODCHECK_CONTEND") or "none")
     p.add_argument("--contend-with", metavar="CMD", help="a co-tenant shell command instead of the built-in load")
@@ -355,6 +409,13 @@ def main(argv=None):
         return 0
     import torch
     dev = a.device or ("cuda" if torch.cuda.is_available() else "cpu")
+    if a.dynamic:
+        try:
+            import torch._dynamo
+            torch._dynamo.config.assume_static_by_default = False
+            torch._dynamo.config.automatic_dynamic_shapes = True
+        except Exception as e:                    # noqa: BLE001
+            print("modcheck_replay: --dynamic not applied: %r" % (e,))
     _model_src(a.capsule)
     rec = torch.load(a.capsule, map_location="cpu", weights_only=False)
     applied, na = switches()
