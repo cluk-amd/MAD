@@ -118,6 +118,20 @@ def _model_src(capsule):
                 setattr(__main__, k, v)
 
 
+def _topk(torch, a, k, chunk=1 << 30):
+    """topk of a 1-d tensor of any size: torch's topk refuses more than 2^31 elements (2026-12-17: a 12.9e9-element
+    activation crashed the replay) -- the top k of each chunk, then of those."""
+    if a.numel() <= chunk:
+        return a.topk(k)
+    vals, idx = [], []
+    for s0 in range(0, a.numel(), chunk):
+        v, i = a[s0:s0 + chunk].topk(min(k, a[s0:s0 + chunk].numel()))
+        vals.append(v)
+        idx.append(i + s0)
+    v, j = torch.cat(vals).topk(k)
+    return v, torch.cat(idx)[j]
+
+
 def _te_autocast(recipe):
     """TransformerEngine's fp8 / fp4 autocast with the run's recipe (None: no-op)."""
     import contextlib
@@ -358,7 +372,7 @@ class Stat:
         a = e.abs()
         n = e.norm()
         k = min(self.topk, a.numel())
-        tv, ti = a.topk(k) if k else (a, a.long())
+        tv, ti = _topk(torch, a, k) if k else (a, a.long())
         sc = torch.stack([n, a.max() if a.numel() else n, (a > elem_tol).sum().double()])
         if self.first is None:
             self.first = v.clone()
