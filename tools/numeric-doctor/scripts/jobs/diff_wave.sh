@@ -12,6 +12,7 @@
 #   [GPUS_PER_RUN=1] [ARMS='A A2 REF ...'] [DTYPE=bfloat16] [TAP=gen,step|fwd] [FUNC=[module:]name] \
 #   [SEEDS=3 [PAIRED=1] [CURVES=tap|log] [LOGRE='loss=<regex>']] [REF_ARGS='--precision bf16' [REF_PLAIN=1]] \
 #   [ARGS_ARMS='<name>=<args>;...'] [CMD_ARMS='<name>=<command>;...'] [ENV_ARMS='<name>=<VAR=V ...>;...'] \
+#   [ARM_TIMEOUT=<s, 1800: one run's limit -- a hung arm is stopped, the wave goes on>] \
 #     ND_ENV=<ARTIFACT_DIR>/env.sh scripts/nd submit --name diff --gpus 8 --exclusive -- diff_wave.sh
 #
 # The inputs must be the same in every run (fixed seed, fixed data order): output_diff says INPUTS_DIFFER
@@ -193,9 +194,16 @@ run_arm() { # run_arm <line> <gpu list>
   local base=${arm%.s*}
   [ -n "${ARGARM[$base]:-}" ] && cmd="$CMD ${ARGARM[$base]}"
   [ -n "${CMDARM[$base]:-}" ] && cmd="${CMDARM[$base]}"
-  "$ND" run --gpus "$gl" --name "nd-diff-${SLURM_JOB_ID:-$$}-$arm" "${envs[@]}" -- \
+  # an arm that hangs (a candidate whose loader thread died and whose loop waits forever, 2026-12-17) is stopped after
+  # ARM_TIMEOUT seconds (nd run stops its container on TERM) and its partial curve set aside: the wave goes on
+  timeout -s TERM "${ARM_TIMEOUT:-1800}" "$ND" run --gpus "$gl" --name "nd-diff-${SLURM_JOB_ID:-$$}-$arm" "${envs[@]}" -- \
     "echo DIFF_ARM $arm env=[$envw]${REF_ARGS:+ ref_args=[$REF_ARGS]}; $cmd" > "$OUT/$arm.log" 2>&1
-  local rc=$? n; n=$(grep -cv '"kind": "meta"' "$ao/outputs.jsonl" 2>/dev/null; true)
+  local rc=$? n
+  if [ "$rc" = 124 ]; then
+    [ -f "$ao/outputs.jsonl" ] && mv "$ao/outputs.jsonl" "$ao/outputs.timeout.jsonl"
+    echo "DIFF_ARM_TIMEOUT $arm after ${ARM_TIMEOUT:-1800}s: stopped, its curve set aside (read $OUT/$arm.log: a hang?)"
+  fi
+  n=$(grep -cv '"kind": "meta"' "$ao/outputs.jsonl" 2>/dev/null; true)
   echo "DIFF_ARM_DONE $arm rc=$rc records=${n:-0} tap_errors=$(grep -c 'tap failed\|patching .* failed' "$OUT/$arm.log"; true)"
 }
 
