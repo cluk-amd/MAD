@@ -223,14 +223,21 @@ for r in recs:
         print("OP_PROBE op=%s ERROR %s" % (r["op"], r["error"]))
         continue
     wrong = r["rel"] > floor.get(r["dtype"], 1e-4) or r["frac_off"] > 1e-4
-    print("OP_PROBE op=%s step=%s shapes=%s dtype=%s rel=%.3g max_abs=%.3g frac_off=%.3g rows_off=%d/%d %s" % (
+    where = ""
+    if r.get("first_bad") is not None:
+        where = " first_bad=row%d,col%d@%dB%s" % (r["first_bad"][0], r["first_bad"][1], r["first_bad_bytes"],
+                                                  " (=2^%d+: a bound)" % r["first_bad_near_pow2"] if r.get("first_bad_near_pow2") else "")
+    print("OP_PROBE op=%s step=%s shapes=%s dtype=%s rel=%.3g max_abs=%.3g frac_off=%.3g rows_off=%d/%d%s%s %s" % (
         r["op"], r["step"], r["shapes"], r["dtype"].replace("torch.", ""), r["rel"], r["max_abs"], r["frac_off"],
-        r["rows_off"], r["rows"], "WRONG" if wrong else "ok"))
+        r["rows_off"], r["rows"], " (sampled of %d)" % r["rows_total"] if r.get("sampled") else "", where,
+        "WRONG" if wrong else "ok"))
     if wrong and (worst is None or r["frac_off"] > worst["frac_off"]):
         worst = r
 if worst:
-    print("OP_PROBE_RESULT=WRONG op=%s shapes=%s rel=%.3g frac_off=%.3g rows_off=%d/%d" % (
-        worst["op"], worst["shapes"], worst["rel"], worst["frac_off"], worst["rows_off"], worst["rows"]))
+    print("OP_PROBE_RESULT=WRONG op=%s shapes=%s rel=%.3g frac_off=%.3g rows_off=%d/%d%s" % (
+        worst["op"], worst["shapes"], worst["rel"], worst["frac_off"], worst["rows_off"], worst["rows"],
+        " first_bad_bytes=%d%s" % (worst["first_bad_bytes"], " near=2^%d" % worst["first_bad_near_pow2"]
+                                   if worst.get("first_bad_near_pow2") else "") if worst.get("first_bad_bytes") is not None else ""))
 else:
     print("OP_PROBE_RESULT=CLEAN ops=%d" % sum("error" not in r for r in recs))
 PYEOF

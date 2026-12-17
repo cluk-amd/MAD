@@ -40,15 +40,18 @@ class Broken(TorchDispatchMode):
             with torch.no_grad():
                 if self.kind == "rows":
                     res[res.shape[0] // 2:] = 0
+                elif self.kind == "from16":          # stores stop at byte 2^16 (row 16 of a [64, 1024] fp32 output)
+                    res.view(-1)[(1 << 16) // res.element_size():] = 0
                 else:
                     res.add_(0.05 * res.abs().mean())
         return out
 
 
-def run(kind, dtype=torch.float32):
+def run(kind, dtype=torch.float32, cols=200, extra=None):
     d = tempfile.mkdtemp()
     os.environ.update({"ND_DIFF_OUT": d, "ND_DIFF_OPCHECK": r"aten\.(mm|addmm)", "ND_DIFF_LOCKSTEP_FROM": "0",
-                       "ND_DIFF_LOCKSTEP_STEPS": "1", "ND_DIFF_OPCHECK_MAXEL": "4096"})
+                       "ND_DIFF_LOCKSTEP_STEPS": "1", "ND_DIFF_OPCHECK_MAXEL": "4096", "ND_DIFF_OPCHECK_FULL": str(1 << 28)})
+    os.environ.update(extra or {})
     import importlib
     import nd_lockstep
     import nd_opcheck
@@ -56,15 +59,13 @@ def run(kind, dtype=torch.float32):
     nd_lockstep._L["step"] = 0
     with Broken(kind):
         nd_opcheck.install(torch)                  # the check sits above the 'kernel'
-        a, b = torch.randn(64, 32, dtype=dtype), torch.randn(32, 200, dtype=dtype)
-        buf = torch.empty(64, 200, dtype=dtype)
+        a, b = torch.randn(64, 32, dtype=dtype), torch.randn(32, cols, dtype=dtype)
+        buf = torch.empty(64, cols, dtype=dtype)
         torch.mm(a, b, out=buf)
-        torch.addmm(torch.randn(200, dtype=dtype), a, b)
-    try:                                            # leave the dispatch stack as found
-        while torch._C._len_torch_dispatch_stack():
-            torch._C._pop_torch_dispatch_stack()
-    except Exception:                               # noqa: BLE001
-        pass
+        torch.addmm(torch.randn(cols, dtype=dtype), a, b)
+    from torch.utils import _python_dispatch as pd    # leave the dispatch stack as found: every mode popped
+    while pd._get_current_dispatch_mode_stack():
+        pd._pop_mode()
     nd_opcheck._C["file"] = None
     return [json.loads(x) for x in open(os.path.join(d, "opcheck.jsonl"))]
 
@@ -77,5 +78,12 @@ check("rows unwritten: half the rows off", recs and recs[0]["rows_off"] == 32 an
 check("rows unwritten: chunked reference (MAXEL) still counts rows", recs and recs[0]["rows"] == 64, recs[:1])
 recs = run("bias")
 check("bias: rel above the bf16 floor", recs and recs[0]["rel"] > 0.02, recs[:1])
+recs = run("from16", cols=1024)
+check("bound: first bad at 2^16 bytes, flagged near 2^16", recs and recs[0].get("first_bad_bytes") == 1 << 16
+      and recs[0].get("first_bad_near_pow2") == 16, recs[:1])
+check("no bound on a clean call", "first_bad_bytes" not in run(None)[0])
+recs = run("rows", extra={"ND_DIFF_OPCHECK_FULL": "1000", "ND_DIFF_OPCHECK_SAMPLE": "8"})
+check("sampled: a huge output checks a sample of rows, still finds the wrong half",
+      recs and recs[0]["sampled"] and recs[0]["rows"] < 64 and recs[0]["rows_off"] > 0 and recs[0]["rows_total"] == 64, recs[:1])
 print("OPCHECK_UNIT=%s %d" % ("FAIL" if FAILS else "PASS", len(FAILS)))
 sys.exit(1 if FAILS else 0)

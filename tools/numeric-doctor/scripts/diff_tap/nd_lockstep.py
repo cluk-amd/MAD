@@ -201,7 +201,22 @@ def install_modcheck(torch, mods):
         return
     cap = int(os.environ.get("ND_DIFF_MODCHECK_MAX", "2"))
     pat = re.compile(rx)
-    picked = [(n, m) for n, m in sorted(mods.values(), key=lambda nm: nm[0]) if pat.search(n)][:cap]
+    # a module whose parameters are huge (a 5M-row embedding: 10 GB capsule, a replay silent 17+ min, 2026-12-17) is
+    # not captured unless ND_DIFF_MODCHECK_MAXBYTES allows it (0: no limit) -- the op check covers its GEMMs cheaply
+    maxb = int(float(os.environ.get("ND_DIFF_MODCHECK_MAXBYTES", str(512 << 20))))
+    big = []
+
+    def small(m):
+        b = sum(p.numel() * p.element_size() for p in m.parameters())
+        return maxb <= 0 or b <= maxb
+    picked = []
+    for n, m in sorted(mods.values(), key=lambda nm: nm[0]):
+        if pat.search(n):
+            (picked if small(m) else big).append((n, m))
+    picked = picked[:cap]
+    if big:
+        _say("module check: skipped %s (parameters over %d MB: ND_DIFF_MODCHECK_MAXBYTES=0 to capture)"
+             % ([n for n, _ in big], maxb >> 20))
     for name, m in picked:
         _L["mods"][name] = m
         m.register_forward_hook(lambda mod, inp, out, _n=name: _fwd(torch, _n, mod, inp, out))

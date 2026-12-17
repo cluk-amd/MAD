@@ -57,17 +57,39 @@ def _ref_block(torch, name, args, kwargs, r0, r1):
     raise ValueError(name)
 
 
+def _row_plan(rows, per_row, full_max, sample):
+    """All rows in blocks when the output is small; else a sample -- the first and last 8 rows and `sample` rows
+    spread evenly -- so a huge output (GBs) is checked in seconds (2026-12-17: a full float64 recompute of a 4.8 GB
+    GEMM was most of a 20-min probe)."""
+    if rows * per_row <= full_max:
+        return list(range(rows)), False
+    idx = set(range(min(8, rows))) | set(range(max(0, rows - 8), rows))
+    step = max(1, rows // max(sample, 1))
+    idx |= set(range(0, rows, step))
+    return sorted(idx), True
+
+
 def _check(torch, name, args, kwargs, out):
     rows = out.shape[-2]
     maxel = int(float(os.environ.get("ND_DIFF_OPCHECK_MAXEL", str(1 << 31))))
     per_row = max(1, out.numel() // max(rows, 1))
+    full_max = int(float(os.environ.get("ND_DIFF_OPCHECK_FULL", str(1 << 28))))
+    plan, sampled = _row_plan(rows, per_row, full_max, int(os.environ.get("ND_DIFF_OPCHECK_SAMPLE", "64")))
     blk = max(1, min(rows, maxel // per_row))
     tol = _TOL.get(str(out.dtype), 1e-3)
     num = den = 0.0
-    max_abs, off, rows_off = 0.0, 0, 0
+    max_abs, off, rows_off, checked = 0.0, 0, 0, 0
+    first_bad = None                       # (row, col) of the first wrong element in row-major order
     scale = None
-    for r0 in range(0, rows, blk):
-        r1 = min(rows, r0 + blk)
+    # contiguous runs of the planned rows, at most blk rows each
+    runs, i = [], 0
+    while i < len(plan):
+        j = i
+        while j + 1 < len(plan) and plan[j + 1] == plan[j] + 1 and plan[j + 1] - plan[i] < blk:
+            j += 1
+        runs.append((plan[i], plan[j] + 1))
+        i = j + 1
+    for r0, r1 in runs:
         ref = _ref_block(torch, name, args, kwargs, r0, r1)
         got = out[..., r0:r1, :].double()
         d = (got - ref)
@@ -77,11 +99,40 @@ def _check(torch, name, args, kwargs, out):
             scale = float(ref.abs().mean()) or 1.0
         bad = d.abs() > tol * (ref.abs() + scale)
         off += int(bad.sum())
-        rows_off += int(bad.reshape(-1, bad.shape[-2], bad.shape[-1]).any(dim=-1).any(dim=0).sum())
+        checked += bad.numel()
+        rb = bad.reshape(-1, bad.shape[-2], bad.shape[-1]).any(dim=0)
+        rws = rb.any(dim=-1)
+        rows_off += int(rws.sum())
+        if first_bad is None and bool(rws.any()):
+            r = int(rws.nonzero()[0])
+            first_bad = (r0 + r, int(rb[r].nonzero()[0]))
         max_abs = max(max_abs, float(d.abs().max()))
         del ref, got, d, bad
-    return {"rel": (num / den) ** 0.5 if den > 0 else (0.0 if num == 0 else float("inf")), "max_abs": max_abs,
-            "frac_off": off / max(out.numel(), 1), "rows_off": rows_off, "rows": rows, "numel": out.numel()}
+    if sampled and first_bad is not None:
+        # the sample's first wrong row is only within `step` rows of the real start: check the rows before it, one by
+        # one, back to the last sampled row that was right -- the start of the wrong region exactly
+        prev = max([r for r in plan if r < first_bad[0]] or [-1])
+        for r in range(prev + 1, first_bad[0]):
+            ref = _ref_block(torch, name, args, kwargs, r, r + 1)
+            d = (out[..., r:r + 1, :].double() - ref).abs()
+            bad = (d > tol * (ref.abs() + scale)).reshape(-1, d.shape[-1]).any(dim=0)
+            if bool(bad.any()):
+                first_bad = (r, int(bad.nonzero()[0]))
+                break
+    res = {"rel": (num / den) ** 0.5 if den > 0 else (0.0 if num == 0 else float("inf")), "max_abs": max_abs,
+           "frac_off": off / max(checked, 1), "rows_off": rows_off, "rows": len(plan), "rows_total": rows,
+           "sampled": sampled, "numel": out.numel()}
+    if first_bad is not None:
+        # where the wrong region starts, in bytes from the output's first element (its strides): a power of two there
+        # is a bound -- an offset width, a buffer size -- not rounding
+        st = out.stride()
+        off_b = (first_bad[0] * st[-2] + first_bad[1] * st[-1]) * out.element_size()
+        res["first_bad"] = list(first_bad)
+        res["first_bad_bytes"] = off_b
+        row_b = abs(st[-2]) * out.element_size()
+        # the wrong region starts within one row past 2^k: a bound at 2^k bytes (an offset's width, a buffer's size)
+        res["first_bad_near_pow2"] = next((k for k in range(16, 41) if 0 <= off_b - (1 << k) < max(row_b, 1)), None)
+    return res
 
 
 def install(torch):
