@@ -28,7 +28,7 @@
  },
  "root_cause": {
   "status": "FOUND",
-  "component": "model_config",
+  "component": "model_code",
   "mechanism": "--lr-schedule manual (the default) sets each group's lr to lr * (step + 1) / warmup: the linear warmup is never capped at 1, so after the 20 warmup steps the lr keeps growing linearly (x15 the peak by step 300); the release's --lr-schedule torch caps the factor with min(1, ...). The optimizer computes the right update for the lr it is given: a hyperparameter difference from step 20, not a numerics fault",
   "location": {
    "kernel": null,

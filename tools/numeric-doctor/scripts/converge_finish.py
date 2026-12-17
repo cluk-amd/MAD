@@ -47,6 +47,13 @@ def wave_lines(wave, arm, curve=None):
     return res, al, ss
 
 
+def spell(x):
+    """The card's spelling: a source edit as `file.py:function` (no directory, no prose after it); anything else as
+    given (2026-12-17: `examples/.../finetune.py:main -- wrap ...` scored DIFFERENT against `finetune.py:main`)."""
+    m = re.search(r"([\w.-]+\.py):(\w+)", x)
+    return "%s:%s" % (os.path.basename(m.group(1)), m.group(2)) if m else x.strip()
+
+
 def closes(arm_line):
     """curve_compare's rule for the switch that fixes it: the arm does not diverge from REF, and does from A."""
     return bool(arm_line) and not re.search(r"\bverdict=(DIVERGE|NO_OVERLAP|NONFINITE)\b", arm_line) \
@@ -72,6 +79,7 @@ def main(argv=None):
     p.add_argument("--condition", action="append", default=[])
     p.add_argument("--evidence", action="append", default=[])
     a = p.parse_args(argv)
+    a.source, a.change, a.alt = [spell(x) for x in a.source], [spell(x) for x in a.change], [spell(x) for x in a.alt]
     art = os.path.abspath(a.art)
     led = os.path.join(art, "ledger.md")
     res, arm_line, same_seed = wave_lines(a.wave, a.arm, a.curve)
