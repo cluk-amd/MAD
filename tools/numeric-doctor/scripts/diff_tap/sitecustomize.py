@@ -20,7 +20,9 @@
 #                             sys.setprofile -- an integer tensor's rows as token records (no logprobs: a differing
 #                             token is a divergence; inputs unverified), a float tensor as an fwd record.
 #   ND_DIFF_TAP=<list>        restrict the taps: gen,step,fwd (default gen,step).
-#   One record = one host read of the outputs the caller is about to read anyway (gen), or of one scalar (step).
+#   One record = one host read of the outputs the caller is about to read anyway (gen); the step tap's scalars
+#   stay on the device and are read in batches (ND_DIFF_FLUSH steps, default 100; 1 in check mode): no host sync
+#   per training step, which would serialise the step with a loader's stream and hide a race (_defer below).
 #
 # CHECK MODE (ND_DIFF_REF=<reference outputs.jsonl>, ND_DIFF_THR=<diff.json from output_diff.py --json>):
 #   each record is judged against the reference's record of the same index as it is written; a divergence prints
@@ -542,6 +544,76 @@ def _patch_hf(mod):
     _say("tap on transformers GenerationMixin.generate (pid %d)" % os.getpid())
 
 
+# ---- the curve tap's deferred scalars ------------------------------------------------------------------------
+# A host read of the loss (.item()) before every backward is a device sync per step: it serialises the step with
+# every other stream -- a data loader rendering batches on its own stream -- and hid a race that fires only while
+# the two overlap (2026-12-16, a Stream-K GEMM beside the loader: the tapped run converged like the good image).
+# The step tap keeps each scalar on its device (a detached 0-dim tensor; no kernel unless it is not fp32 or a
+# view of something larger) and reads them all at once every ND_DIFF_FLUSH steps (default 100; 1 in check mode,
+# ND_DIFF_REF, which judges each record as it comes), after ND_DIFF_FLUSH_SEC seconds (60), and at exit -- one
+# sync per batch, not per step. The records and their order are the same as a per-step read's.
+_FLUSH = max(1, int(os.environ.get("ND_DIFF_FLUSH") or (1 if _REF else 100)))
+_FLUSH_SEC = float(os.environ.get("ND_DIFF_FLUSH_SEC") or 60)
+_PEND = {"q": [], "steps": 0, "t": None}
+
+
+def _defer(torch, i, field, t):
+    """Queue one scalar record (field loss / gnorm of step i) without reading it."""
+    import time
+    v = t.detach().reshape(())
+    if v.dtype != torch.float32:
+        v = v.float()
+    elif v.untyped_storage().nbytes() > 16:          # a view of a larger tensor: do not keep that alive
+        v = v.clone()
+    st = torch.cuda.current_stream(v.device) if v.is_cuda else None
+    with _LOCK:
+        _PEND["q"].append((i, field, v, st))
+        if field == "loss":
+            _PEND["steps"] += 1
+        now = time.monotonic()
+        if _PEND["t"] is None:
+            _PEND["t"] = now
+        due = _PEND["steps"] >= _FLUSH or now - _PEND["t"] >= _FLUSH_SEC
+    if due:
+        _flush_steps()
+
+
+def _flush_steps():
+    """Read the queued scalars (one host read per device) and write their records in order."""
+    import time
+    with _LOCK:
+        q, _PEND["q"], _PEND["steps"], _PEND["t"] = _PEND["q"], [], 0, time.monotonic()
+    if not q:
+        return
+    try:
+        import torch
+        vals = [None] * len(q)
+        by_dev = {}
+        for k, (_, _, v, st) in enumerate(q):
+            by_dev.setdefault(v.device, []).append(k)
+        for d, ks in by_dev.items():
+            if d.type == "cuda":
+                cur = torch.cuda.current_stream(d)
+                for s in {q[k][3] for k in ks if q[k][3] is not None and q[k][3] != cur}:
+                    cur.wait_stream(s)                   # a scalar made on another stream: ordered before the read
+            got = torch.stack([q[k][2].to(d) for k in ks]).tolist()
+            for k, x in zip(ks, got):
+                vals[k] = x
+    except Exception as e:                               # noqa: BLE001 -- the tap never stops the run
+        _say("step tap: reading %d queued scalars failed: %r" % (len(q), e))
+        return
+    for (i, field, _, _), x in zip(q, vals):
+        rec = {"kind": "step", "i": i, field: _f(x)}
+        if field == "loss":
+            _emit(rec)
+        elif _OUT:
+            with _LOCK:
+                _file("outputs.jsonl").write(json.dumps(rec) + "\n")
+    if _OUT:
+        with _LOCK:
+            _file("outputs.jsonl").flush()
+
+
 # ---- torch: training taps and the torch-level switches -------------------------------------------------------
 
 
@@ -599,9 +671,8 @@ def _patch_torch(torch):
                 _S["step"] += 1
                 if _MOD_REQS:
                     _mod_arm(_S["step"])
-                rec = {"kind": "step", "i": i, "loss": _f(self.detach().float().reshape(()).item())}
-                _S["last_step"] = rec
-                _emit(rec)
+                _S["last_step"] = i
+                _defer(torch, i, "loss", self)
             return obw(self, *a, **kw)
         T.backward = backward
         import torch.nn.utils as U
@@ -611,17 +682,17 @@ def _patch_torch(torch):
         def clip_grad_norm_(*a, **kw):
             n = ocl(*a, **kw)
             last = _S.get("last_step")
-            if last is not None and _OUT:
+            if last is not None and _OUT and torch.is_tensor(n):
                 try:
-                    with _LOCK:
-                        _file("outputs.jsonl").write(json.dumps(
-                            {"kind": "step", "i": last["i"], "gnorm": _f(n.float().item())}) + "\n")
+                    _defer(torch, last, "gnorm", n)
                 except Exception:
                     pass
             return n
         CG.clip_grad_norm_ = clip_grad_norm_
         U.clip_grad_norm_ = clip_grad_norm_
-        _say("tap on Tensor.backward / clip_grad_norm_ (pid %d)" % os.getpid())
+        atexit.register(_flush_steps)       # registered after torch's own exit handlers: runs before them
+        _say("tap on Tensor.backward / clip_grad_norm_ (pid %d; no host read per step: flushed every %d steps%s)"
+             % (os.getpid(), _FLUSH, ", check mode" if _REF else ""))
     if _FUNC:
         _install_func_tap()
     if "fwd" in _TAPS or _MOD_REQS:
@@ -635,6 +706,7 @@ def _patch_torch(torch):
 
 
 def _close():
+    _flush_steps()
     if _REF:
         print("ND_DIFF_CHECK records=%d hits=%d tie_flips=%d inputs_differ=%d"
               % (_S["n"], _S["hits"], _S["ties"], _S["inp"]), flush=True)
