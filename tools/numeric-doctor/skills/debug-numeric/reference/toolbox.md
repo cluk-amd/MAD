@@ -14,9 +14,17 @@ two minutes: take the answer and move on.
    (k/N) in A and in REF (or with the fix).
 2. **Root cause**: which component / kernel / code computes wrong, under which conditions, and the evidence (a
    comparison against a reference: float64, chunked, another version -- never "it changed so it must be it").
-3. **Fix or workaround, validated as an A/B with counts**: the reproducer stock vs fixed, AND the model trained
+   **Depth**: when the cause is inside a library or compiled kernel, name the instruction, code-generation or source
+   difference behind it if a tool (kernel diff, patch sweep, a source diff) or the known-issue search below reaches
+   it within the budget; otherwise state the kernel and its conditions, and what is still open.
+3. **Known issues -- once, as soon as a library / compiler / kernel component is implicated** (when the web is available): one round of 2-3 web
+   calls on that component's tracker and source for the symptom (`<library> <arch> <op or kernel> wrong <condition>`;
+   the issue tracker, then the source at the versions in play). A hit is a hypothesis: confirm it on your reproducer
+   (the workaround or variable it names is a fix candidate and, for a compiled kernel, the fixing variant for the
+   kernel diff), never take it on trust. Ledger the calls and what they gave.
+4. **Fix or workaround, validated as an A/B with counts**: the reproducer stock vs fixed, AND the model trained
    with the fix against REF (the gap closes).
-4. **Report + card**: `<ARTIFACT_DIR>/report.md`, `result.json` (`python3 scripts/result_card.py check
+5. **Report + card**: `<ARTIFACT_DIR>/report.md`, `result.json` (`python3 scripts/result_card.py check
    <ARTIFACT_DIR>` = `RESULT_CARD_CHECK=OK`; spellings in `step9-report.md` *Result card* -- read only that table).
    The finishers below write both.
 
