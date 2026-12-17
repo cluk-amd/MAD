@@ -356,7 +356,7 @@ case $sub in
             nw=$((cb - pe)); [ $nw -lt 5 ] && nw=5; echo "nd wait: --max $wmax -> $nw (one call stays under ${cb}s)"; wmax=$nw
           fi
         fi
-        t0=$SECONDS; poll=${ND_WAIT_POLL:-20}; rc=0
+        t0=$SECONDS; poll=${ND_WAIT_POLL:-5}; rc=0
         while :; do
           ended=0
           for n in "${names[@]}"; do
@@ -415,7 +415,7 @@ case $sub in
         stop) [ -n "$rpid" ] && { kill -- "-$rpid" 2>/dev/null || kill "$rpid" 2>/dev/null; }   # setsid: its group, sbatch subshell too
               echo "stopped=$(date -Is)" >> "$(nd_jobs_dir)/$1.job"; echo "stopped the submit-limit retrier of $1 (never queued)"; exit 0 ;;
       esac
-      poll=${ND_WAIT_POLL:-20}
+      poll=${ND_WAIT_POLL:-5}
       if [ -n "$wmax" ] && [ $((SECONDS - t0 + poll)) -gt "$wmax" ]; then
         echo "ND_JOB=pending STATE=SUBMIT_PENDING (per-user submit limit; retrying since $since) LOG=-"; exit 3
       fi
@@ -432,7 +432,7 @@ case $sub in
         if [ "${SINGLE_SESSION:-0}" = 1 ] && { [ -z "$wmax" ] || [ "$wmax" -gt 300 ]; }; then
           nd_die "SINGLE_SESSION=1 (one SSH session): only a bounded foreground wait -- 'nd wait $1 --max 240'"
         fi
-        poll=${ND_WAIT_POLL:-20}; rc=0          # t0: set before a pending job's wait, so --max covers both
+        poll=${ND_WAIT_POLL:-5}; rc=0          # t0: set before a pending job's wait, so --max covers both
         while :; do
           st=$(sch_state "$id"); case $st in DONE*|FAILED*|HELD*) break ;; esac
           if [ -n "$wmax" ] && [ $((SECONDS - t0 + poll)) -gt "$wmax" ]; then
