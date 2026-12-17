@@ -23,7 +23,11 @@
 # that is wrong the same way every call repeats its error (-> 1). <out>/modcheck.jsonl, one record per step and
 # result, and a summary per result at the window's end; <out>/modcheck_<module>.pt at the window's first step:
 # the module, its inputs, grad_output, autocast state and the float64 results -- the standalone reproducer
-# (scripts/modcheck_replay.py).
+# (scripts/modcheck_replay.py). Megatron / TransformerEngine modules (validated 2026-12-17, PP2 x DP4): the copy
+# shares what cannot be copied (configs, process groups, autograd nodes), its parameters get a fresh zero main_grad
+# (TE's fused wgrad writes it), their gradients are not compared (main_grad sums the micro-batches); the reproducer
+# drops process groups, local functions and bound methods (a config's grad_sync_func would pickle the whole model)
+# and needs the image's Megatron on PYTHONPATH to load.
 #
 # OPTIMIZER CHECK (ND_DIFF_OPTCHECK=1, in the lockstep window; ND_DIFF_OPTCHECK_MAX=<elements> (64M)): before
 # optimizer.step the parameters, their gradients and the optimizer's state are copied; after it, the same update is
@@ -71,24 +75,81 @@ def _rank():
     return int(os.environ.get("RANK", "0") or 0)
 
 
-def sync(torch, opt, t, params):
+def _mstate(torch, mo):
+    """A Megatron optimizer's state outside the torch optimizer: the RNG tracker's named CUDA states (dropout in
+    tensor-parallel regions) and the fp16 loss scale."""
+    st = {}
+    try:
+        from megatron.core.tensor_parallel.random import get_cuda_rng_tracker
+        st["rng_tracker"] = get_cuda_rng_tracker().get_states()
+    except Exception:                                         # noqa: BLE001
+        pass
+    gs = getattr(mo, "grad_scaler", None)
+    if gs is not None and torch.is_tensor(getattr(gs, "_scale", None)):
+        st["loss_scale"] = gs._scale.detach().clone()
+    return st
+
+
+def _mload(torch, mo, st):
+    if "rng_tracker" in st:
+        try:
+            from megatron.core.tensor_parallel.random import get_cuda_rng_tracker
+            get_cuda_rng_tracker().set_states(st["rng_tracker"])
+        except Exception as e:                                # noqa: BLE001
+            _say("lockstep: Megatron RNG tracker state not restored: %r" % (e,))
+    gs = getattr(mo, "grad_scaler", None)
+    if "loss_scale" in st and gs is not None and torch.is_tensor(getattr(gs, "_scale", None)):
+        gs._scale.copy_(st["loss_scale"])
+
+
+def _unsupported(mo):
+    """Why lockstep cannot restore this Megatron optimizer's state, or None."""
+    if mo is None:
+        return None
+    ddp = getattr(mo, "ddp_config", None)
+    if getattr(ddp, "use_megatron_fsdp", False):
+        return "Megatron-FSDP (the main weights live in its own buffers)"
+    cfg = getattr(mo, "config", None)
+    if getattr(cfg, "reuse_grad_buf_for_mxfp8_param_ag", False):
+        return "Megatron reuse_grad_buf_for_mxfp8_param_ag (the parameters live in the gradient buffer)"
+    return None
+
+
+def sync(torch, opt, t, params, idx=0, megatron=None):
     """At the start of step t (after optimizer step t-1): save (reference) or load (the others) its state -- every
-    rank its own file (state_<t>.r<rank>.pt; rank 0 keeps state_<t>.pt), local shards of DTensor parameters, the
-    optimizer's per-parameter state tensors (moments, step counts) copied one by one. Not load_state_dict: it also
+    rank its own file (state_<t>.r<rank>.pt; rank 0 keeps state_<t>.pt; an optimizer after the first of a step,
+    Megatron's chained ones, `.o<idx>` before .pt), local shards of DTensor parameters, the optimizer's
+    per-parameter state tensors (moments, step counts) copied one by one. Not load_state_dict: it also
     replaces each group's hyperparameters and implementation flags with the saver's -- a for-loop reference made a
     foreach arm for-loop and its learning rate the reference's, hiding exactly the optimizer and schedule faults
-    (2026-12-16) -- and it does not take local shards."""
+    (2026-12-16) -- and it does not take local shards.
+    Megatron (megatron = the Megatron optimizer around `opt`): `params` are its fp32 main parameters (shards under
+    the distributed optimizer); this runs inside its step_with_ready_grads, after the inner step and BEFORE it copies
+    the main parameters into the model's bf16 parameters and all-gathers them -- so the loaded state reaches the
+    model weights on every rank; the grad buffers are zeroed by Megatron's train_step before the next forward. Also
+    saved: Megatron's RNG tracker states and the fp16 loss scale."""
     mode = os.environ.get("ND_DIFF_LOCKSTEP")
     if mode not in ("save", "load") or not in_window(t) or t == 0:
         return
+    if _L.get("unsupported"):
+        return
+    why = _unsupported(megatron)
+    if why:
+        if not _L.get("unsupported"):
+            _L["unsupported"] = True
+            _say("lockstep: unsupported for %s -- the window runs free" % why)
+        return
     r = _rank()
-    path = os.path.join(os.environ["ND_DIFF_LOCKSTEP_DIR"], "state_%d%s.pt" % (t, "" if r == 0 else ".r%d" % r))
+    path = os.path.join(os.environ["ND_DIFF_LOCKSTEP_DIR"], "state_%d%s%s.pt" % (
+        t, "" if r == 0 else ".r%d" % r, "" if not idx else ".o%d" % idx))
     if mode == "save":
         st = {"params": [_local(p).detach().clone() for p in params],
               "state": [{k: (_local(v).detach().clone() if torch.is_tensor(v) else v)
                          for k, v in opt.state.get(p, {}).items()} for p in params],
               "rng_cpu": torch.get_rng_state(),
               "rng_cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None}
+        if megatron is not None:
+            st["megatron"] = _mstate(torch, megatron)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         torch.save(st, path + ".tmp")
         os.replace(path + ".tmp", path)          # atomic: a loader never reads half a file
@@ -102,6 +163,13 @@ def sync(torch, opt, t, params):
         time.sleep(2)
     # to the CPU: the random-number states must stay CPU ByteTensors; copy_ moves the rest to each tensor's device
     st = torch.load(path, map_location="cpu", weights_only=False)
+    if len(st["params"]) != len(params) or any(tuple(_local(p).shape) != tuple(q.shape)
+                                               for p, q in zip(params, st["params"])):
+        _L["unsupported"] = True
+        _say("lockstep: unsupported for a different parameter layout (%s holds %d tensors, this optimizer %d, or "
+             "other shapes: the arms shard / bucket the parameters differently) -- the window runs free" % (
+                 path, len(st["params"]), len(params)))
+        return
     with torch.no_grad():
         for p, q, sq in zip(params, st["params"], st["state"]):
             _local(p).copy_(q)
@@ -118,6 +186,8 @@ def sync(torch, opt, t, params):
     torch.set_rng_state(st["rng_cpu"])
     if st["rng_cuda"] is not None and torch.cuda.is_available():
         torch.cuda.set_rng_state_all(st["rng_cuda"])
+    if megatron is not None and st.get("megatron"):
+        _mload(torch, megatron, st["megatron"])
     _say("lockstep: loaded the state of step %d <- %s" % (t, path))
 
 
@@ -137,8 +207,10 @@ def install_modcheck(torch, mods):
         m.register_forward_hook(lambda mod, inp, out, _n=name: _fwd(torch, _n, mod, inp, out))
         m.register_full_backward_hook(lambda mod, gi, go, _n=name: _bwd(_n, gi, go))
         for pn, p in m.named_parameters():   # the gradient as backward wrote it -- before the script clips it
-            if hasattr(p, "to_local"):
-                continue    # a sharded parameter's gradient is reduced over ranks: not one call's -- out / grad_in only
+            if hasattr(p, "to_local") or hasattr(p, "main_grad"):
+                # a sharded parameter's gradient is reduced over ranks: not one call's; Megatron's param.grad is a
+                # placeholder (main_grad accumulates the micro-batches) -- out / grad_in only
+                continue
             p.register_post_accumulate_grad_hook(lambda par, _n=name, _pn=pn: _pgrad(_n, _pn, par))
     _say("module check on %s (window steps %d-%d)" % ([n for n, _ in picked] or "nothing: no module matches %r" % rx,
                                                        window()[0], window()[1] - 1))
@@ -186,7 +258,7 @@ def _bwd(name, gi, go):
 
 def _pgrad(name, pn, par):
     r = _L["rec"].get(name)
-    if BUSY[0] or r is None:
+    if BUSY[0] or r is None or par.grad is None:
         return
     r.setdefault("pgrad", {})["grad." + pn] = par.grad.detach().clone()
 
@@ -297,8 +369,7 @@ def check(torch, t, out_dir):
             try:
                 _save_repro(torch, out_dir, name, m, r, ref, actual)
             except Exception as e:                            # noqa: BLE001
-                safe = re.sub(r"[^\w.-]", "_", name)
-                part = os.path.join(out_dir, "modcheck_%s.pt" % safe)
+                part = _repro_path(out_dir, name)
                 if os.path.exists(part):
                     os.remove(part)                          # a half-written file is not a reproducer
                 _append(out_dir, [{"step": t, "module": name, "error": "reproducer not saved: %r" % e}])
@@ -307,9 +378,66 @@ def check(torch, t, out_dir):
         _summary(out_dir)
 
 
+def _opaque(v):
+    """Objects a module may hold that cannot be copied or pickled -- a process group (Megatron / TransformerEngine
+    modules keep their tensor-parallel group), a CUDA stream or event: shared by the copy, dropped from the reproducer."""
+    t, mod = type(v).__name__, type(v).__module__ or ""
+    return (t.endswith("ProcessGroup") or t in ("Stream", "Event", "Work", "AccumulateGrad")
+            or mod.startswith("torch._C._distributed") or mod == "torch._C._functions"
+            or (mod.startswith("torch") and t.endswith("Backward0")))            # autograd nodes
+
+
+def _opaque_types():
+    try:
+        import torch._C._distributed_c10d as c10d
+    except Exception:                                         # noqa: BLE001
+        return []
+    return [v for v in vars(c10d).values() if isinstance(v, type)
+            and (v.__name__.endswith("ProcessGroup") or v.__name__.startswith("ProcessGroup") or v.__name__ == "Work")]
+
+
+_ATOM = (str, bytes, int, float, bool, complex, type(None))
+
+
+def _memo(m):
+    """A deepcopy memo under which the copy owns its submodules and tensors (parameters, buffers, a parameter's
+    tensor attributes such as Megatron's main_grad -- a fused wgrad of the recompute must not land in the run's
+    buffer) and SHARES every other object the modules or their parameters hold: configs, process groups, autograd
+    nodes, helper objects -- which a framework module (Megatron / TransformerEngine) keeps and which cannot be
+    copied (2026-12-17: ProcessGroup, AccumulateGrad)."""
+    import torch
+    memo = {}
+
+    def share(v, depth):
+        if isinstance(v, _ATOM) or torch.is_tensor(v) or isinstance(v, torch.nn.Module):
+            return
+        if isinstance(v, (dict, list, tuple, set, frozenset)):
+            if depth < 4:
+                for x in list(v.values() if isinstance(v, dict) else v):
+                    share(x, depth + 1)
+            return
+        memo[id(v)] = v
+    for sub in m.modules():
+        for k, v in vars(sub).items():
+            if k not in ("_parameters", "_buffers", "_modules"):
+                share(v, 0)
+        for t in list(sub._parameters.values()) + list(sub._buffers.values()):
+            for v in (vars(t).values() if t is not None and hasattr(t, "__dict__") else ()):
+                share(v, 0)
+    return memo
+
+
 def _bare(m):
     """A deep copy of the module without hooks (ours are lambdas: they would fire again, and cannot be pickled)."""
-    c = copy.deepcopy(m)
+    disp = copy._deepcopy_dispatch                            # process groups: shared by the copy, not copied
+    added = [t for t in _opaque_types() if t not in disp]
+    for t in added:
+        disp[t] = lambda x, memo: x
+    try:
+        c = copy.deepcopy(m, _memo(m))
+    finally:
+        for t in added:
+            disp.pop(t, None)
     for sub in c.modules():
         for d in ("_forward_hooks", "_forward_pre_hooks", "_backward_hooks", "_backward_pre_hooks",
                   "_forward_hooks_with_kwargs", "_forward_pre_hooks_with_kwargs", "_forward_hooks_always_called"):
@@ -322,10 +450,17 @@ def _ref64(torch, m, r):
     """The call again in float64 (autocast and TE's fp8 / fp4 autocast off) -> (results, "fp64"); a module that
     refuses float64 (TransformerEngine's) in float32 -> (results, "fp32")."""
     last = None
+    orig = dict(m.named_parameters())
     for dt, tag in ((torch.float64, "fp64"), (torch.float32, "fp32")):
         BUSY[0] = True
         try:
             mh = _bare(m).to(dt)
+            # a Parameter's copy / dtype conversion drops its Python attributes -- Megatron's main_grad, which TE's
+            # fused wgrad accumulation writes: the original's, tensors as fresh zeros (never the run's grad buffer)
+            for pn, p in mh.named_parameters():
+                for k, v in vars(orig[pn]).items() if pn in orig and hasattr(orig[pn], "__dict__") else ():
+                    if not hasattr(p, k):
+                        setattr(p, k, torch.zeros(v.shape, dtype=v.dtype, device=p.device) if torch.is_tensor(v) else v)
             ins = [x.detach().to(dt).requires_grad_(True) if torch.is_tensor(x) and x.is_floating_point() else x
                    for x in r["inputs"]]
             dev = r["autocast"][2]
@@ -391,7 +526,7 @@ def _picklable(m):
         return isinstance(f, types.FunctionType) and "<locals>" in getattr(f, "__qualname__", "")
 
     def scrub(v, depth):
-        if local(v):
+        if local(v) or _opaque(v):
             return None
         if depth > 5 or id(v) in seen or isinstance(v, (str, bytes, int, float, bool, type, types.ModuleType)):
             return v
@@ -417,19 +552,38 @@ def _picklable(m):
     return m
 
 
-def _save_repro(torch, out_dir, name, m, r, ref, actual):
+def _repro_path(out_dir, name):
     safe = re.sub(r"[^\w.-]", "_", name)
-    path = os.path.join(out_dir, "modcheck_%s%s.pt" % (safe, "" if _rank() == 0 else ".r%d" % _rank()))
+    return os.path.join(out_dir, "modcheck_%s%s.pt" % (safe, "" if _rank() == 0 else ".r%d" % _rank()))
+
+
+def _save_repro(torch, out_dir, name, m, r, ref, actual):
+    path = _repro_path(out_dir, name)
     import inspect
     try:
         mfile = inspect.getsourcefile(type(m))
     except (TypeError, OSError):
         mfile = None
+    import functools
+    import pickle
+    import types
+
+    class _Pickler(pickle.Pickler):                           # a process group deep in the module -> None
+        def reducer_override(self, obj):                      # ... and a local function / lambda (a hook's)
+            local = isinstance(obj, types.FunctionType) and "<locals>" in getattr(obj, "__qualname__", "")
+            # a method bound to an object (Megatron's config.grad_sync_func = the DDP model's, grad_scale_func = the
+            # optimizer's): it would pickle the whole model, optimizer and buffers into the reproducer (218 MB for a
+            # 512 x 512 linear, 2026-12-17)
+            f = obj.func if isinstance(obj, functools.partial) else obj
+            bound = isinstance(f, types.MethodType) and not isinstance(f.__self__, type)
+            return (type(None), ()) if local or bound or _opaque(obj) else NotImplemented
+    pm = types.SimpleNamespace(Pickler=_Pickler, Unpickler=pickle.Unpickler, dump=pickle.dump, load=pickle.load,
+                               __name__="pickle")
     torch.save({"module_name": name, "module": _picklable(_bare(m).cpu()),
                 "module_class": "%s.%s" % (type(m).__module__, type(m).__qualname__), "module_file": mfile, "inputs": [x.cpu() if torch.is_tensor(x) else x
                                                                                    for x in r["inputs"]],
                 "grad_out": r["grad_out"][0].cpu(), "autocast": (r["autocast"][0], r["autocast"][1]),
                 "te_recipe": r.get("te_recipe"),
                 "device": r["autocast"][2], "ref64": {k: v.cpu() for k, v in ref.items()},
-                "actual": {k: v.cpu() for k, v in actual.items()}, "calls": r["calls"]}, path)
+                "actual": {k: v.cpu() for k, v in actual.items()}, "calls": r["calls"]}, path, pickle_module=pm)
     _say("module check: reproducer %s" % path)
