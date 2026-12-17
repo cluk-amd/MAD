@@ -74,7 +74,9 @@ horizon or a very noisy loss (a loss that moves by more than ~10% from batch to 
 `NOISE_TOO_HIGH`, the same seeds paired `DIVERGE` at p < 0.001) (seed i of A and of REF see the same batches; with 3 pairs the test has 2 degrees of
 freedom and loses to the default when the runs drift apart -- `curve_compare.py`). Not when the fault is random (`same_seed=A:differs`): A's runs then vary by more than
 the batches, and pairing throws the pairs' spread at the test (2026-12-16: paired 3 seeds `NOISE_TOO_HIGH`,
-unpaired 5 `DIVERGE`). Ledger the result line and
+unpaired 5 `DIVERGE`). An unpaired `NOISE_TOO_HIGH` with >= 3 seeds and a
+deterministic A is re-judged paired by the wave itself, on the same runs (`CONVERGE_PAIRED unpaired=... paired=...`;
+`curve.unpaired.txt` kept) -- no second wave for it. Ledger the result line and
 `curve.txt`'s `CONVERGE_ARM` lines.
 
 ## Read the verdict
@@ -82,7 +84,7 @@ unpaired 5 `DIVERGE`). Ledger the result line and
 | `CONVERGE_WAVE_RESULT` | meaning | next |
 |---|---|---|
 | `DIVERGE switch=<s>` | A's curve leaves REF's seed band from step `at` (3 windows in a row, p < 0.01, >= 1% for the loss / 10% for the grad norm), and flipping `<s>` alone brings it back (that arm does not diverge from REF, and A diverges from it: `vs_a=DIVERGE`) | **the signal.** `<s>` names the component; the broad workaround is the switch itself (ledger it now -- step 8 reports it). Then *Into the ladder* below |
-| `DIVERGE switch=<suspect>` (a source-suspect arm, `step1-converge.md`) | the suspect line alone closes the gap: the arm is `SAME` as REF and diverges from A | **the cause is that code**: skip *Locate* and lockstep -- the wave was already the per-factor experiment (on: the gap; off: none). Go to step 7 (`step7-case-convergence.md`, the source row): say why the line is wrong, then step 8 |
+| `DIVERGE switch=<suspect>` (a source-suspect arm, `step1-converge.md`) | the suspect line alone closes the gap: the arm is `SAME` as REF and diverges from A | **the cause is that code**: the wave was already the per-factor experiment (on: the gap; off: none) and the fix's validation on the model. *The short finish* below -- the run ends there |
 | `DIVERGE switch=NONE_SINGLE` | real, but no single switch removes it | two switches together (`ARMS`), the fp32 extra, the `run_diff.py` suspects as arms; or a config / data bug -- re-read `run_diff.json` |
 | `DIVERGE switch=-` | real; no flip arms ran (`ARMS='A REF'`, an image reference) | the bisection: a wave with the catalogue's arms, in the bad image |
 | `SAME` | equivalence shown: over the last third of `<HORIZON>` the gap's 90% interval lies inside +-1% | report it: no convergence difference between these configurations at this horizon. A gap the user still sees later: a longer `<HORIZON>` |
@@ -94,6 +96,30 @@ unpaired 5 `DIVERGE`). Ledger the result line and
 optimizer term); `growing=no` = an offset from early on (a config difference, a wrong scale, data). `direction=-`
 (A converges *lower* than REF) is still a difference: a training loss below the reference can be a leak (a
 duplicated batch, a mask), report it the same way.
+
+## The short finish
+
+A source suspect's arm (or a `run_diff.py` config value's) closes the gap: `DIVERGE switch=<arm>`, its
+`CONVERGE_ARM name=<arm>` not `DIVERGE` against REF and `vs_a=DIVERGE`. Read the suspect line's function once more
+if you have not (why is it wrong? against what -- the library's own behaviour, the formula it replaces, the
+docstring's premise), then ONE call does steps 3-9 -- no Locate, lockstep, capture, reproducer package, fix
+harness or NaN report, and no step 3-9 file to read:
+
+```bash
+python3 <REPO_ROOT>/scripts/converge_finish.py <ARTIFACT_DIR> --wave <wave dir> --arm flip_<name> \
+  [--curve <a re-judged curve_compare output>] --source <file.py:function> [--config key=value] [--env VAR=VALUE] \
+  --component <model_code|model_config|data> --verdict <MODEL_WRONG_VALUE|none> --mechanism '<one line>' \
+  --defence '<none | the guard and why it missed>' --fix-kind <source_patch|config_change> \
+  --change <file.py:function | key=value> [--alt <the flag / value that avoids it>] [--condition '<..>']
+# CONVERGE_FINISH=DONE card=OK escalate=no report=<ARTIFACT_DIR>/report.md
+```
+
+It writes ROOT_CAUSE.md, fix/README.md, report.md and result.json (step9-report.md's spellings: `--component`
+and `--verdict` by its rules -- a line of code computes wrong: `model_code` + `MODEL_WRONG_VALUE`; the code is
+right, a value wrong: `model_config` + `none`; which samples a rank reads: `data` + `none`), checks the card and
+logs steps 3-9. `REFUSED` (the wave is not `DIVERGE`, the arm does not close it, or A is nondeterministic): the
+full path. `card=` not OK: fix the named field in result.json and re-run `result_card.py check`. Then the run's
+final message: the report's verdict, its path, and the defects you hit.
 
 ## Locate: the first tensor that leaves the reference
 

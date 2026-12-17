@@ -119,7 +119,7 @@ def load_run(path, res=None):
     text = re.sub(r"\x1b\[[0-9;]*m", "", text)          # log colours
     pats = res if res is not None else BUILTIN_RE
     for m, rx in pats:
-        rc = re.compile(rx)
+        rc = re.compile(rx, re.M)        # a log is many lines: ^ / $ are a line's (2026-12-17: `^` matched nothing)
         for n, mt in enumerate(rc.finditer(text)):
             if rc.groups >= 2:
                 put(m, mt.group(1), mt.group(2))

@@ -219,6 +219,17 @@ if [ "${SEEDS:-0}" -ge 2 ] 2>/dev/null; then
   done
   "$PY" "$ND_REPO_HOST/scripts/curve_compare.py" "${args[@]}" | tee "$OUT/curve.txt"
   v=$(sed -n 's/^CONVERGE_RESULT=\([A-Z_]*\).*/\1/p' "$OUT/curve.txt")
+  # unpaired too weak, but seed i of every arm sees the same batches (ND_SEED sets the data order) and A repeats
+  # itself: judge the same runs paired too, instead of a second wave (2026-12-17: runs resubmitted the wave for it)
+  if [ "$v" = NOISE_TOO_HIGH ] && [ "${PAIRED:-0}" != 1 ] && [ "${#RA[@]}" -ge 3 ] && [ "${#RA[@]}" = "${#RR[@]}" ] \
+     && ! grep -q '^CONVERGE_SAME_SEED arm=A differs' "$OUT/curve.txt"; then
+    cp "$OUT/curve.txt" "$OUT/curve.unpaired.txt"
+    "$PY" "$ND_REPO_HOST/scripts/curve_compare.py" "${args[@]}" --paired > "$OUT/curve.txt"
+    vp=$(sed -n 's/^CONVERGE_RESULT=\([A-Z_]*\).*/\1/p' "$OUT/curve.txt")
+    echo "CONVERGE_PAIRED unpaired=NOISE_TOO_HIGH paired=$vp (the same runs; curve.unpaired.txt kept)"
+    grep '^CONVERGE_' "$OUT/curve.txt"
+    v=$vp
+  fi
   sw=$(sed -n 's/^CONVERGE_SWITCH=\([^ ]*\).*/\1/p' "$OUT/curve.txt")
   ssa=$(sed -n 's/^CONVERGE_SAME_SEED arm=A \([a-z_]*\)\( step=\([0-9]*\)\)\{0,1\}.*/\1@\3/p' "$OUT/curve.txt")
   ssr=$(sed -n 's/^CONVERGE_SAME_SEED arm=REF \([a-z_]*\)\( step=\([0-9]*\)\)\{0,1\}.*/\1@\3/p' "$OUT/curve.txt")
