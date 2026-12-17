@@ -423,6 +423,8 @@ def main(argv=None):
         res_pats = []
         for s in args.re:
             n, _, rx = s.partition("=")
+            if not re.fullmatch(r"\w+", n):            # a bare regex (2026-12-17: LOGRE without `loss=`): the loss
+                n, rx = "loss", s
             res_pats.append((n, rx))
 
     for x in args.same_seed:

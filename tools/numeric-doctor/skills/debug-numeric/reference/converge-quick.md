@@ -81,7 +81,8 @@ python3 <REPO_ROOT>/scripts/converge_finish.py <ARTIFACT_DIR> --wave <wave dir> 
 # CONVERGE_FINISH=DONE card=OK escalate=no report=<ARTIFACT_DIR>/report.md
 ```
 
-`--component` / `--verdict`: a line of the run's code computes wrong (a hook, a formula, a patched function, a
+`--config` / `--env`: A's setting under which the faulty code runs (`splitk_dither=on`), never the fix's value -- that
+goes in `--change` / `--alt`. `--component` / `--verdict`: a line of the run's code computes wrong (a hook, a formula, a patched function, a
 hand-written schedule or update) -> `model_code` + `MODEL_WRONG_VALUE`; the code is right and a value is wrong (an
 lr, eps, batch size in a config or the launcher) -> `model_config` + `none`; which samples a rank reads (sampler,
 shard arithmetic, duplication) -> `data` + `none`. `REFUSED`: the full path (`step2-converge.md`). `card=` not

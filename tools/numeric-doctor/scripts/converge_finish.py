@@ -67,7 +67,7 @@ def main(argv=None):
     p.add_argument("--arm", required=True)
     p.add_argument("--curve", help="a re-judged curve_compare output (default <wave>/curve.txt)")
     p.add_argument("--source", action="append", default=[])
-    p.add_argument("--config", action="append", default=[])
+    p.add_argument("--config", action="append", default=[], help="A's setting under which the fault runs (not the fix's)")
     p.add_argument("--env", action="append", default=[])
     p.add_argument("--component", required=True)
     p.add_argument("--verdict", required=True, choices=["MODEL_WRONG_VALUE", "KERNEL_BUG", "none"])
