@@ -269,7 +269,7 @@ def convergence(led):
          "metric": first(r"\bCONVERGE_RESULT=DIVERGE metric=(\w+)"),
          "locate": g(r"\bTELEMETRY_RESULT=((?:FIRST|CLASS|GLOBAL)\b[^\n]*?phase=\w+(?: kind=\w+)?(?: group=\S+)?)"),
          "modcheck": g(r"\bMODCHECK_RESULT=(WRONG module=\S+ result=\S+)"),
-         "replay": [m.group(1) for l in led for m in [re.search(r"\bMODCHECK_REPLAY_RESULT=(\w+ worst=\S+)", l)] if m]}
+         "replay": [m.group(1) for l in led for m in [re.search(r"\bMODCHECK_REPLAY_RESULT=(\w+(?: bad=\S+)? worst=\S+(?: result=\S+)?)", l)] if m]}
     if c["switch"] in ("-", "NONE_SINGLE"):
         c["switch"] = None
     return {k: v for k, v in c.items() if v} if any(c.values()) else {}

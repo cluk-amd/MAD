@@ -7,7 +7,13 @@
 # environment, on this node.
 #
 #   CAPSULE=<ART>/diff/<job>/A/modcheck_<module>.pt  [SWITCH_ENV='VAR=value ...']  [NAME=repro-mod-<module>]
-#   [ITERS=10] ND_ENV=<ARTIFACT_DIR>/env.sh scripts/nd submit --name modpkg --gpus 1 --step 'step6[G1]' -- modcheck_package.sh
+#   [CONTEND=none|side-stream|process] [ITERS=10, 200 with CONTEND]
+#     ND_ENV=<ARTIFACT_DIR>/env.sh scripts/nd submit --name modpkg --gpus 1 --step 'step6[G1]' -- modcheck_package.sh
+#
+# CONTEND: a fault that fires only beside other GPU work (a race: the training script's loader on its own stream, a
+# co-tenant job) is CLEAN in a solo replay however many iterations run; with CONTEND the package's run.sh replays
+# beside that load (modcheck_replay.py --contend) and judges every iteration: WRONG bad=<k>/<N> with k > 0, and
+# validate.sh needs the switched run CLEAN bad=0/<N> beside the same load.
 #
 # The package: capsule/<the .pt>, scripts/modcheck_replay.py, the runtime layer (scripts/nd + env, the profile's
 # image and runtime knobs baked in: package_lib.sh), run.sh (replays the module's call ITERS times and compares it
@@ -26,6 +32,15 @@ ART=${ND_ART_HOST:?no artifact dir: use the investigation env.sh as ND_ENV}
 LEDGER=${LEDGER:-$ART/ledger.md}
 LG() { [ -f "$LEDGER" ] && python3 "$(nd_tool ledger.py)" "$LEDGER" "$@" >/dev/null; return 0; }
 STEP=${STEP:-step6[G1]}
+CONTEND=${CONTEND:-none}
+case $CONTEND in none|side-stream|process) ;; *) nd_die "CONTEND=$CONTEND: none, side-stream or process" ;; esac
+# a race hits 5-13% of contended replays (2026-12-17, the W4 encoder): 200 iterations miss it with p < 1e-4
+if [ "$CONTEND" = none ]; then ITERS=${ITERS:-10}; else ITERS=${ITERS:-200}; fi
+case $CONTEND in
+  side-stream) cdesc="a thread of the replay loops an elementwise kernel on its own stream, as a data loader does" ;;
+  process) cdesc="a second process on the same GPU loops an elementwise kernel, as a co-tenant job does" ;;
+  *) cdesc="" ;;
+esac
 : "${CAPSULE:?CAPSULE=<modcheck_<module>.pt>}"
 [ -f "$CAPSULE" ] || CAPSULE=$ART/$CAPSULE
 [ -s "$CAPSULE" ] || nd_die "CAPSULE=$CAPSULE: no such file"
@@ -36,7 +51,9 @@ rm -rf "$P" && mkdir -p "$P/capsule" "$P/scripts" || nd_die "cannot create $P"
 cp -- "$CAPSULE" "$P/capsule/" && cp -- "$ND_REPO_HOST/scripts/modcheck_replay.py" "$P/scripts/"
 ship_runtime "$P" || nd_die "ship_runtime failed"
 # a module class the image cannot import (defined in the training script): its source file, when the capsule names it
-src=$("$ND" run --gpus 0 -- "python3 -c 'import torch,sys; r=torch.load(sys.argv[1], map_location=\"cpu\", weights_only=False); print(\"MODSRC\", r.get(\"module_file\") or \"-\", r.get(\"module_class\") or \"-\")' \$ND_ART/${CAPSULE#"$ART"/}" 2>/dev/null | sed -n 's/^MODSRC //p' | tail -1)
+# (read by modcheck_replay.py --module-src: a plain torch.load fails on exactly such a class -- the class is not
+# importable, so the capsule did not load and model_src/ was never shipped)
+src=$("$ND" run --gpus 0 -- "python3 \$ND_REPO/scripts/modcheck_replay.py --module-src \$ND_ART/${CAPSULE#"$ART"/}" 2>/dev/null | sed -n 's/^MODSRC //p' | tail -1)
 msrc=${src%% *}
 if [ -n "$msrc" ] && [ "$msrc" != - ] && [ -f "$msrc" ]; then
   mkdir -p "$P/model_src" && cp -- "$msrc" "$P/model_src/"
@@ -55,38 +72,51 @@ cat >"$P/run.sh" <<EOF
 #
 #   bash run.sh          # on a GPU node
 #   sbatch [<site args: account, partition, GPU request>] run.sh    # Slurm, from this directory
-#   RUNTIME=apptainer|docker|podman|native  IMAGE=...  GPU=0  ITERS=$((${ITERS:-10}))  EXTRA_ENV='VAR=value ...'
+#   RUNTIME=apptainer|docker|podman|native  IMAGE=...  GPU=0  ITERS=$ITERS  CONTEND=$CONTEND  EXTRA_ENV='VAR=value ...'
 # this site: ${site_cmd:-bash run.sh}
+# CONTEND=$CONTEND${cdesc:+: $cdesc -- the fault needs other GPU work beside it; CONTEND=none replays alone}
 #
-# Result: the last line, MODCHECK_REPLAY_RESULT=<WRONG|CLEAN> worst=<result> rel=<..>. See README.md.
+# Result: the last line, MODCHECK_REPLAY_RESULT=<WRONG|CLEAN|ERROR> bad=<k>/<N> worst=<rel> result=<r> ... See README.md.
 set -uo pipefail
 if [ -n "\${SLURM_JOB_ID:-}" ]; then HERE=\$SLURM_SUBMIT_DIR; else HERE=\$(dirname -- "\$0"); fi
 HERE=\$(cd -- "\$HERE" && pwd -P) || exit 2
 [ -f "\$HERE/scripts/modcheck_replay.py" ] || { echo "run.sh must run from (or be submitted from) its own directory"; exit 2; }
 $(runtime_lines)
-exec "\$HERE/scripts/nd" run --gpus "\${GPU:-0}" -- "PYTHONPATH=\\\$ND_REPO/model_src:\\\${PYTHONPATH:-} python3 \\\$ND_REPO/scripts/modcheck_replay.py \\\$ND_REPO/capsule/$cap --iters \${ITERS:-${ITERS:-10}}"
+exec "\$HERE/scripts/nd" run --gpus "\${GPU:-0}" -- "PYTHONPATH=\\\$ND_REPO/model_src:\\\${PYTHONPATH:-} python3 \\\$ND_REPO/scripts/modcheck_replay.py \\\$ND_REPO/capsule/$cap --iters \${ITERS:-$ITERS} --contend \${CONTEND:-$CONTEND}"
 EOF
 chmod +x "$P/run.sh"
 if [ -n "${SWITCH_ENV:-}" ]; then
   cat >"$P/validate.sh" <<EOF
 #!/bin/bash
-# The verdict: run.sh in the run's configuration must be WRONG, and with \`$SWITCH_ENV\` (the configuration the
-# investigation's switch names) CLEAN. Last line: VALIDATE_RESULT=<PASS|FAIL> stock=<..> switched=<..>
+# The verdict: run.sh in the run's configuration must be WRONG (bad > 0 of its ITERS iterations), and with
+# \`$SWITCH_ENV\` (the configuration the investigation's switch names) CLEAN (bad = 0 of as many)${cdesc:+ -- both beside
+# the same GPU load, CONTEND=$CONTEND}. A switch the replay cannot apply (an optimizer switch: one module call has
+# no optimizer) fails: its CLEAN would prove nothing.
+# Last line: VALIDATE_RESULT=<PASS|FAIL> stock=<..> bad=<k>/<N> switched=<..> bad=<k>/<N>
 set -uo pipefail
 HERE=\$(cd -- "\$(dirname -- "\$0")" && pwd -P) || exit 2
-a=\$(bash "\$HERE/run.sh" 2>&1 | sed -n 's/^MODCHECK_REPLAY_RESULT=//p' | tail -1)
+ao=\$(bash "\$HERE/run.sh" 2>&1)
+a=\$(printf '%s\n' "\$ao" | sed -n 's/^MODCHECK_REPLAY_RESULT=//p' | tail -1)
 base=\$(sed -n "s/^export EXTRA_ENV=\\\${EXTRA_ENV-'\\(.*\\)'}.*/\\1/p" "\$HERE/run.sh")
-b=\$(EXTRA_ENV="\${EXTRA_ENV:-\$base} $SWITCH_ENV" bash "\$HERE/run.sh" 2>&1 | sed -n 's/^MODCHECK_REPLAY_RESULT=//p' | tail -1)
+bo=\$(EXTRA_ENV="\${EXTRA_ENV:-\$base} $SWITCH_ENV" bash "\$HERE/run.sh" 2>&1)
+b=\$(printf '%s\n' "\$bo" | sed -n 's/^MODCHECK_REPLAY_RESULT=//p' | tail -1)
 echo "stock:    \${a:-no result}"; echo "switched: \${b:-no result}"
 case "\$a|\$b" in WRONG*"|"CLEAN*) v=PASS ;; *) v=FAIL ;; esac
-echo "VALIDATE_RESULT=\$v stock=\${a%% *} switched=\${b%% *}"
+na=\$(printf '%s\n' "\$bo" | sed -n 's/^MODCHECK_REPLAY_SWITCH=NOT_APPLICABLE \([^ ]*\).*/\1/p' | paste -sd, -)
+[ -n "\$na" ] && { v=FAIL; echo "the switch does not apply to a module replay: \$na"; }
+ka=\$(grep -o 'bad=[0-9]*/[0-9]*' <<<"\$a" | head -1); kb=\$(grep -o 'bad=[0-9]*/[0-9]*' <<<"\$b" | head -1)
+echo "VALIDATE_RESULT=\$v stock=\${a%% *} \${ka:-bad=?} switched=\${b%% *} \${kb:-bad=?}\${na:+ switch_not_applicable=\$na}"
 EOF
   chmod +x "$P/validate.sh"
 fi
 
 # verify: the extracted tarball's own run.sh (and validate.sh) in an empty environment, as a vendor runs it
 tb=$ART/$NAME.tar.gz
-tar -czf "$tb" -C "$ART" "$NAME" || nd_die "tar failed"
+# a module capsule is GBs of float data: level 1 compresses it about as well as the default, several times faster
+# (pigz: on all cores) -- still a plain .tar.gz for the vendor (2026-12-16: 1.5 GB, two default-level packs)
+if command -v pigz >/dev/null; then GZ="pigz -1"; else GZ="gzip -1"; fi
+t0=$SECONDS
+tar -I "$GZ" -cf "$tb" -C "$ART" "$NAME" || nd_die "tar failed"
 rm -rf "$V" && mkdir -p "$V" && tar -xzf "$tb" -C "$V" || nd_die "extract failed"
 X=$V/$NAME
 vr() { env -i HOME="$HOME" USER="${USER:-$(id -un)}" LOGNAME="${LOGNAME:-$(id -un)}" PATH="$PATH" \
@@ -106,9 +136,12 @@ One call of the module \`$mod\`, captured in lockstep from the model run (debug-
 its inputs, the gradient its output received, the run's autocast state (torch's, and TransformerEngine's fp8 /
 fp4 recipe), and the same call recomputed in float64 (float32 for a module that refuses float64).
 \`run.sh\` replays the call -- forward and backward -- and compares each result (out, grad_in<i>, grad.<param>) with
-the stored high-precision one: \`rel\` = ||replay - reference|| / ||reference||.
+the stored high-precision one: \`rel\` = ||replay - reference|| / ||reference||, judged in every iteration: an
+iteration is bad when a result is off by more than the floor (bf16 autocast 0.02, else 0.005), or by more than 3x the
+same result's best iteration (a race's small hit). WRONG = at least one bad iteration of ITERS ($ITERS).
+$( [ -n "$cdesc" ] && printf '\nThe fault fires only while other GPU work runs: run.sh replays beside a GPU load, CONTEND=%s (%s).\n`CONTEND=none bash run.sh` replays alone: CLEAN there is expected.\n' "$CONTEND" "$cdesc")
 
-    bash run.sh             # last line MODCHECK_REPLAY_RESULT=<WRONG|CLEAN> worst=<result> rel=<..>
+    bash run.sh             # last line MODCHECK_REPLAY_RESULT=<WRONG|CLEAN> bad=<k>/<N> worst=<rel> result=<r> ...
 $( [ -n "${SWITCH_ENV:-}" ] && printf '    bash validate.sh        # WRONG as is, CLEAN with %s: VALIDATE_RESULT=PASS\n' "$SWITCH_ENV")
 
 Verified from the extracted tarball on $host ($(date +%F)): run.sh -> ${res:-no result}${SWITCH_ENV:+; validate.sh -> $val}.
@@ -117,7 +150,8 @@ EOF
 # an empty README is a broken package, not a pass (2026-12-16: a heredoc expansion error left it empty, PASS)
 [ -s "$P/README.md" ] || { echo "MODCHECK_PACKAGE_RESULT=ERROR validate=$val tarball=- (README.md empty: the heredoc failed)"; exit 1; }
 # the README is part of the package: pack again (the verified files are unchanged)
-tar -czf "$tb" -C "$ART" "$NAME" || nd_die "tar failed"
+tar -I "$GZ" -cf "$tb" -C "$ART" "$NAME" || nd_die "tar failed"
 sha=$(sha256sum "$tb" | cut -d' ' -f1); size=$(stat -c %s "$tb")
-LG note "$STEP" "TARBALL $sha $tb size=$size module=$mod replay=${res:-none} validate=$val (verified extracted on $host)"
+LG note "$STEP" "TARBALL $sha $tb size=$size module=$mod contend=$CONTEND replay=${res:-none} validate=$val (verified extracted on $host)"
+echo "MODCHECK_PACKAGE_TIME seconds=$((SECONDS - t0)) size=$size (pack, verify, pack)"
 echo "MODCHECK_PACKAGE_RESULT=$v validate=$val tarball=$tb"

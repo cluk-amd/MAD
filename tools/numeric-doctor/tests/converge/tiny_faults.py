@@ -26,3 +26,30 @@ class BiasedLinear(torch.nn.Linear):
     def forward(self, x):
         y = super().forward(x)
         return y if y.dtype == torch.float64 else y + 0.05 * y.detach().abs().mean()
+
+
+class FlakyLinear(torch.nn.Linear):
+    """A Linear whose output is wrong in one call out of `every` (a few elements x 100) -- an intermittent fault, a
+    race's shape: a replay's median over iterations is clean, its count of bad iterations is not
+    (test_modcheck_replay.py)."""
+    every = 5
+    calls = 0
+
+    def forward(self, x):
+        y = super().forward(x)
+        if y.dtype == torch.float64:
+            return y
+        FlakyLinear.calls += 1
+        if FlakyLinear.calls % FlakyLinear.every == 0:
+            y = y.clone()
+            y.view(-1)[:8] *= 100.0
+        return y
+
+
+class LowPrecisionFaultLinear(torch.nn.Linear):
+    """A Linear whose output is 5% off in bf16 / fp16 only (a wrong low-precision kernel): WRONG under autocast,
+    CLEAN with ND_DIFF_AUTOCAST=0 (test_modcheck_package.sh: the switch reaches the replay)."""
+
+    def forward(self, x):
+        y = super().forward(x)
+        return y + 0.05 * y.detach().abs().mean() if y.dtype in (torch.bfloat16, torch.float16) else y

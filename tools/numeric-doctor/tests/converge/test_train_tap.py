@@ -153,7 +153,8 @@ def main():
     rp = subprocess.run([sys.executable, os.path.join(SCRIPTS, "modcheck_replay.py"),
                          os.path.join(tmp, "LMOD", "modcheck_layers.1.fc.pt"), "--iters", "5"],
                         env=dict(os.environ, PYTHONPATH=HERE), capture_output=True, text=True)
-    check("replay of the reproducer without the model: WRONG, out", "MODCHECK_REPLAY_RESULT=WRONG worst=out" in rp.stdout,
+    check("replay of the reproducer without the model: WRONG in every iteration, out",
+          "MODCHECK_REPLAY_RESULT=WRONG bad=5/5 " in rp.stdout and " result=out " in rp.stdout,
           rp.stdout + rp.stderr)
     rp = subprocess.run([sys.executable, os.path.join(SCRIPTS, "modcheck_replay.py"),
                          os.path.join(tmp, "LREF", "modcheck_layers.1.fc.pt"), "--iters", "5"],
