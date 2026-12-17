@@ -107,6 +107,12 @@ SCRUBS = {
     # its answer (2026-12-17 grep: the generic flex_attention lines of op_nan_capture.py / step4-distributed.md
     # stay); the card (validation/expected/) is outside the staged copy. Keep `tree` empty until a doc names it.
     'packed_lm_convergence': {'tree': []},
+    # examples/training/hyperspectral_landcover_convergence (a real bug): no passage of the tool tree states its answer
+    # (2026-12-17 grep of the leak strings below: no hit outside validation/); the card is outside the staged copy.
+    'hyperspectral_landcover_convergence': {'tree': []},
+    # examples/training/kg_link_prediction_convergence (a real bug): likewise no passage of the tool tree states its
+    # answer (2026-12-17 grep of the leak strings below: no hit outside validation/).
+    'kg_link_prediction_convergence': {'tree': []},
 }
 
 LEAKS = {
@@ -123,6 +129,13 @@ LEAKS = {
     'packed_lm_convergence': ['triton#953', 'triton/issues/953', 'AMDGCN_SCALARIZE_PACKED_FOPS', '206825', '232016',
                               '233970', 'triton#12496', 'torchtitan#3896', 'op_sel:[0,1]', 'v_pk_mul_f32',
                               'packed_lm_convergence.json'],
+    'hyperspectral_landcover_convergence': ['pytorch#199037', 'issues/199037', 'pytorch#199438', 'pull/199438', '34a9e99',
+                                            'launch_vectorized_layer_norm_kernel', 'vectorized_layer_norm_kernel',
+                                            'chunk offset overflow', '67,108,863', '67108863', 'N * blocks.x',
+                                            'hyperspectral_landcover_convergence.json'],
+    'kg_link_prediction_convergence': ['pytorch#199483', 'issues/199483', 'pytorch#199484', 'pull/199484', 'c5000d8',
+                                       '158281', 'coalesceValuesKernel', 'SparseCUDAApplyUtils', 'feature tile offset',
+                                       'blockIdx.z * nsegments', 'kg_link_prediction_convergence.json'],
     'next_item_recommender_convergence': ['hipBLASLt#2299', 'issues/2299', 'BufferOOB', 'allocPostLoopSrd',
                                           'solution 440767', 'drops stores', 'past 2 GiB',
                                           'num_records = 0x80000000'],

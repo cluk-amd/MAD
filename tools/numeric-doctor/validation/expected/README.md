@@ -78,3 +78,17 @@ names only the expected wave verdict and metric; `switch`, `locate` and `modchec
 validation run. The trigger is the script's own `kernel_options` plus the dynamic-shape recompile its
 sequence-length warmup causes; the cause is the gfx950 Triton code generation, so `component` is `triton` and the
 config line is a `source_alternatives` entry. Blind staging: `tests/converge/blind_scrubs_additions.py`.
+
+`hyperspectral_landcover_convergence.json` (2026-12-17) is a held-out real-bug convergence card (pytorch/pytorch#199037,
+the ROCm layer_norm chunked launch whose 32-bit pointer advance wraps past 67,108,863 rows), written when the example was
+built (op probe, the example's run.sh over 3 seeds, the micro-batch and chunked-LayerNorm workarounds) -- not from a skill
+session: `convergence.switch` and `locate` stay open. The trigger is the workload's own size (every pixel of 6 scenes of
+4096^2 is a row); the reference is a newer image whose PyTorch has the fix, so a run that blames "the image" or another
+library compares DIFFERENT on `root_cause`. Blind staging: `tests/converge/blind_scrubs_additions.py`.
+
+`kg_link_prediction_convergence.json` (2026-12-17) is a held-out real-bug convergence card (pytorch/pytorch#199483, the
+ROCm sparse COO coalesce kernel that leaves the columns past the first 256 unwritten), written when the example was
+built (op probe over seven images, the example's run.sh over 3 seeds, the split-table and dense-gradient workarounds) --
+not from a skill session: `convergence.switch` and `locate` stay open. The trigger is the workload's own 512-wide sparse
+entity table coalesced by SparseAdam; the reference is the PyTorch 2.8 image (before the regression). Blind staging:
+`tests/converge/blind_scrubs_additions.py`.
