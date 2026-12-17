@@ -44,8 +44,9 @@ j = json.load(open(sys.argv[3])) if os.path.isfile(sys.argv[3]) else {}
 print(c, int(d), (j.get("modules") or [p["first"] or "-"])[0])' "$ND_REPO_HOST/scripts" "$PROBE_DIR" "$DEEPEN")
 CONTEND=${CONTEND:-$P_CONTEND}
 PKG_MODULE=${PKG_MODULE:-$P_MOD}
+PKG_AUTO=0
 if [ -z "${PKG_SWITCH+x}" ]; then   # the first candidate that is plain variables (a file path does not ship)
-  PKG_SWITCH=$(printf '%s' "${CANDS:-}" | tr ';' '\n' | grep -v '/' | grep '=' | head -1 | cut -d= -f2-)
+  PKG_SWITCH=$(printf '%s' "${CANDS:-}" | tr ';' '\n' | grep -v '/' | grep '=' | head -1 | cut -d= -f2-); PKG_AUTO=1
 fi
 echo "[$(date)] kernel_fix host=$(hostname -s) job=${SLURM_JOB_ID:-local} probe=$PROBE_DIR out=$OUT contend=$CONTEND" \
   "dynamic=${DYNAMIC:-$P_DYN} package=${PKG:-1}:$PKG_MODULE switch='${PKG_SWITCH:-}'"
@@ -77,6 +78,29 @@ if [ -n "$pkg_pid" ]; then
   pl=$(grep -h '^MODCHECK_PACKAGE_RESULT=' "$OUT/package.log" | tail -1)
   [ -n "$pl" ] || pl="MODCHECK_PACKAGE_RESULT=ERROR validate=- tarball=- ($(tail -1 "$OUT/package.log"))"
   [ "${DYNAMIC:-$P_DYN}" = 1 ] && pl="$pl (the package replays the static compile: no --dynamic)"
+fi
+# the package was built in parallel with the candidates, on a guessed switch; if that switch did not fix it, build
+# it again on the best CLEAN plain-variable candidate -- in this job (2026-12-17: a run resubmitted the whole fix job)
+if [ -n "$pkg_pid" ] && [ "$PKG_AUTO" = 1 ] && ! grep -q 'validate=PASS' <<< "$pl"; then
+  best=$(python3 - "$OUT/fix.log" "${CANDS:-}" <<'PYEOF'
+import re, sys
+env = dict(c.split("=", 1) for c in sys.argv[2].split(";") if "=" in c and "/" not in c)
+clean = []
+for l in open(sys.argv[1], errors="replace"):
+    m = re.match(r"KERNEL_FIX cand=(\S+) .*bad=(\d+)/(\d+).*verdict=CLEAN", l)
+    if m and m.group(1) in env:
+        clean.append((int(m.group(2)), m.group(1)))
+print(env[sorted(clean)[0][1]] if clean else "")
+PYEOF
+)
+  if [ -n "$best" ] && [ "$best" != "$PKG_SWITCH" ]; then
+    echo "KERNEL_FIX_PACKAGE_RETRY first switch '$PKG_SWITCH' did not validate: rebuilding with '$best'"
+    PKG_SWITCH=$best
+    ( CAPSULE=$PROBE_DIR/A/modcheck_$PKG_MODULE.pt CONTEND=$pc SWITCH_ENV=$PKG_SWITCH STEP=${PKG_STEP:-step6[G1]} \
+        bash "$ND_REPO_HOST/scripts/jobs/modcheck_package.sh" > "$OUT/package.log" 2>&1 )
+    pl=$(grep -h '^MODCHECK_PACKAGE_RESULT=' "$OUT/package.log" | tail -1)
+    [ -n "$pl" ] || pl="MODCHECK_PACKAGE_RESULT=ERROR validate=- tarball=- ($(tail -1 "$OUT/package.log"))"
+  fi
 fi
 sleep 1
 echo "KERNEL_FIX_PACKAGE $pl switch=${PKG_SWITCH:--} log=$OUT/package.log"
