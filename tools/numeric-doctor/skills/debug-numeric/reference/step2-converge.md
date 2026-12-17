@@ -153,7 +153,9 @@ layers and its own earlier steps (the rules: its docstring).
 rank (`TELEMETRY_RESULT[rank k]`), and each arm's own ranks are checked against each other --
 `TELEMETRY_DATA shared=<ranks>` (those ranks read the same batches: in a data-parallel group, duplicated data) and
 `TELEMETRY_REPLICAS=DIVERGE step=<t> tensor=<t> ranks=<r>` (replicated weights or gradients that should agree bit for
-bit do not: a collective, an RNG, data or ordering fault on those ranks; FSDP shards, `@shard`, are not compared
+bit do not: a collective, an RNG, data or ordering fault on those ranks; FSDP shards, `@shard` (Megatron's
+distributed optimizer too: `<param>@shard`, `module.` stripped; pipeline stages reuse local layer indexes, so
+`decoder.layers.0` exists on every stage -- read names per rank, `topology.r<k>.json` says each rank's pp / tp / dp), are not compared
 across ranks). Ranks are grouped first (`TELEMETRY_GROUPS`): by equal first-step weights (data-parallel replicas),
 else -- tensor / pipeline parallel, nothing replicated -- by the same module and parameter set; data and replicas
 are checked within a group only. A kind with under 4 tensors (a pipeline stage's few parameters) that moves as a

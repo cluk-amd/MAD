@@ -85,8 +85,20 @@ R='python3 $ND_REPO/scripts/modcheck_replay.py $ND_ART/diff/<job>/A/modcheck_<mo
 nd submit --name rp-a --gpus 1 -- exec.sh -- "$R"                                     # A's configuration
 nd submit --name rp-s --gpus 1 -- exec.sh -- "TORCH_BLAS_PREFER_HIPBLASLT=0 $R"       # the switch flipped
 nd wait rp-a rp-s --max 240
-# MODCHECK_REPLAY_RESULT=<WRONG|CLEAN> worst=<result> rel=<..>   -- WRONG in one, CLEAN in the other: the verdict
+# MODCHECK_REPLAY_RESULT=<WRONG|CLEAN|ERROR> bad=<k>/<N> worst=<rel> result=<r> ...  -- WRONG in one, CLEAN in the other
 ```
+
+Every iteration is judged against float64 (`--iters N`, default 10): `bad=<k>/<N>` counts the wrong ones.
+**A fault that fires in some calls only** (`INTERMITTENT`, `intermittent=<k>/<n>`, `CONVERGE_NONDETERMINISTIC`):
+a lone replay never shows it -- the GPU is idle, nothing races. Replay it beside GPU work:
+`--contend side-stream` (a thread loading the GPU on its own stream, as a data loader does) or `--contend process`
+(a second process on the same GPU; `--contend-with '<cmd>'` for your own load), `--iters 100`. WRONG `bad>0`
+contended, CLEAN solo and CLEAN contended with the switch (or in the good image): a race in A's kernel, needing
+concurrency (2026-12-17: solo 0/100 bit-identical, side-stream 5-9/100 wrong, the switch 0/100). The switch's
+environment is applied by the replay itself (`ND_DIFF_AUTOCAST=0`, `ND_DIFF_TF32=0`, ...; one it cannot apply says
+`MODCHECK_REPLAY_SWITCH=NOT_APPLICABLE`). Then which kernel: `torch.profiler` around the replay in both images /
+configurations names the GEMM kernels (`step7-case-gemm.md`), and the library's own switches for that kernel family
+are the per-factor experiments.
 
 Ledger both lines. Then **step 6** packages and verifies it in one job -- never by hand (2026-12-16: a hand-built
 package took 12 min and six retries -- user name, aiter's cache dir, a /tmp docker cannot see):
@@ -94,13 +106,14 @@ package took 12 min and six retries -- user name, aiter's cache dir, a /tmp dock
 ```bash
 $LG start 'step6[G1]'          # the packaging job is step 6's: open its visit first
 CAPSULE=diff/<job>/A/modcheck_<module>.pt SWITCH_ENV='<the switch, e.g. TORCH_BLAS_PREFER_HIPBLASLT=0>' \
-  nd submit --name modpkg --gpus 1 --step 'step6[G1]' --wait 240 -- modcheck_package.sh
+  [CONTEND=side-stream [ITERS=200]] nd submit --name modpkg --gpus 1 --step 'step6[G1]' --wait 240 -- modcheck_package.sh
 # MODCHECK_PACKAGE_RESULT=<WRONG|CLEAN|ERROR> validate=<PASS|FAIL|-> tarball=<ART>/repro-mod-<module>.tar.gz
 ```
 
 The package: the capsule, `scripts/modcheck_replay.py`, the runtime layer with the profile's image and knobs baked
 in (as the capsule packages: `scripts/env/package_lib.sh`; an `EXTRA_ENV` path in the artifact dir -- aiter's JIT
-cache -- is shipped and pointed at), `run.sh`, `validate.sh` (WRONG as is, CLEAN with `SWITCH_ENV`) and a
+cache -- is shipped and pointed at), `run.sh`, `validate.sh` (WRONG as is, CLEAN with `SWITCH_ENV`; with `CONTEND`
+both contended, over `ITERS` iterations: `bad=` counts) and a
 README; verified from the extracted tarball in an empty environment; the ledger gets step 6's `TARBALL` line.
 `WRONG` + `validate=PASS` is a finished reproducer: step 6's other checks (`step6-finish.md`) apply to it as to a
 capsule package. **Step 7**: the module names the kernel family -- a Linear's `grad.weight` is
