@@ -38,6 +38,14 @@
 # short horizon. scripts/telemetry_compare.py names the first tensor and phase that leave REF: a
 # `TELEMETRY_RESULT=FIRST|GLOBAL|NONE_ABOVE ...` line before the last line.
 #
+# Module probe (PROBE=<regex on module names>, step2-converge.md / converge-quick.md *Decisive tests*): A alone runs
+# CMD (a short horizon: PROBE_FROM + a few steps) with the module capture on the matching modules at step PROBE_FROM
+# (default 2; PROBE_MAX modules, 6), then every captured call is replayed against float64 -- alone and under each
+# PROBE_CONTEND mode (default "none side-stream"), PROBE_ITERS iterations (100), and once per PROBE_ENV variant
+# ('<name>=<VAR=V ...>;...': REF's environment, a workaround) -- one table, no REF run, no lockstep:
+#   MODULE_PROBE module=<m> variant=<stock|name> contend=<c> MODCHECK_REPLAY_RESULT=<WRONG|CLEAN> bad=<k>/<N> ...
+#   MODULE_PROBE_RESULT=WRONG module=<m> gated=<no|contention> [fixed_by=<variant,..>] | CLEAN modules=<n> | NO_CAPSULES
+#
 # Several ranks per arm (GPUS_PER_RUN=8, CMD = torchrun ...): every rank writes its own telemetry; the comparison runs per
 # rank (TELEMETRY_RESULT[rank k]), plus each arm's data sharing / replica agreement (telemetry_compare.py --replicas);
 # COLLCHECK=1 checks every collective in the window from the ranks' records (collcheck_compare.py: COLLCHECK_RESULT).
@@ -140,6 +148,7 @@ if [ "${LOCKSTEP:-0}" = 1 ]; then
   for l in "${ARMLINES[@]}"; do case ${l%%|*} in REF|REF.s*|REF.d*) ref+=("$l") ;; *) rest+=("$l") ;; esac; done
   ARMLINES=("${ref[@]}" "${rest[@]}")
 fi
+[ -n "${PROBE:-}" ] && ARMLINES=("A|")       # the module probe runs A alone
 NG=$(nd_ngpus); SLOTS=$((NG / GPR)); [ "$SLOTS" -ge 1 ] || nd_die "GPUS_PER_RUN=$GPR > $NG GPUs on this node"
 echo "diff wave: framework=$FW arms=${#ARMLINES[@]} gpus_per_run=$GPR slots=$SLOTS out=$OUT${MODULES:+ modules=$MODULES}"
 for l in "${ARMLINES[@]}"; do echo "  arm ${l%%|*}: ${l#*|}"; done
@@ -159,6 +168,11 @@ run_arm() { # run_arm <line> <gpu list>
            --env "ND_DIFF_LOCKSTEP_FROM=${LOCKSTEP_FROM:-1}" --env "ND_DIFF_LOCKSTEP_STEPS=${LOCKSTEP_STEPS:-3}")
     [ -n "${MODCHECK:-}" ] && envs+=(--env "ND_DIFF_MODCHECK=$MODCHECK" --env "ND_DIFF_MODCHECK_MAX=${MODCHECK_MAX:-2}")
     [ "${OPTCHECK:-0}" = 1 ] && envs+=(--env ND_DIFF_OPTCHECK=1)
+  fi
+  if [ -n "${PROBE:-}" ]; then   # module discovery rides on the telemetry tap: a huge interval, no activations
+    envs+=(--env "ND_DIFF_TELEMETRY=1000000000" --env ND_DIFF_TELEMETRY_ACT=0 --env "ND_DIFF_MODCHECK=$PROBE"
+           --env "ND_DIFF_MODCHECK_MAX=${PROBE_MAX:-6}" --env "ND_DIFF_LOCKSTEP_FROM=${PROBE_FROM:-2}"
+           --env ND_DIFF_LOCKSTEP_STEPS=1)
   fi
   if [ -n "${MODULES:-}" ]; then
     envs+=(--env "ND_DIFF_MODULES=$MODULES")
@@ -189,6 +203,67 @@ for b in $(seq 0 "$SLOTS" $((n - 1))); do
   wait
 done
 
+if [ -n "${PROBE:-}" ]; then
+  mapfile -t CAPS < <(ls "$OUT"/A/modcheck_*.pt 2>/dev/null | grep -v '\.r[0-9]*\.pt$')
+  [ "${#CAPS[@]}" -gt 0 ] || { echo "MODULE_PROBE_RESULT=NO_CAPSULES dir=$OUT  (no module matched PROBE='$PROBE' at step"\
+    "${PROBE_FROM:-2}, or the run ended first -- read $OUT/A.log: '[diff-tap] module check on ...')"; exit 0; }
+  variants=("stock|")
+  if [ -n "${PROBE_ENV:-}" ]; then IFS=';' read -r -a _pe <<< "$PROBE_ENV"; for x in "${_pe[@]}"; do [ -n "$x" ] && n_=${x%%=*} && variants+=("${n_//_/-}|${x#*=}"); done; fi
+  k=0
+  for cap in "${CAPS[@]}"; do
+    m=$(basename "$cap" .pt); m=${m#modcheck_}
+    for v in "${variants[@]}"; do
+      for c in ${PROBE_CONTEND:-none side-stream}; do
+        [ "${v%%|*}" != stock ] && [ "$c" = none ] && [ "${PROBE_CONTEND:-none side-stream}" != none ] && continue
+        f="$OUT/probe_${m}_${v%%|*}_$c.log"; g=$(( k % NG )); k=$((k + 1))
+        ( "$ND" run --gpus "$g" --name "nd-probe-${SLURM_JOB_ID:-$$}-$k" --env "PYTHONPATH=$TAP_PP" -- \
+            "${v#*|} python3 \$ND_REPO/scripts/modcheck_replay.py $(rt_path "$cap") --contend $c --iters ${PROBE_ITERS:-100}" \
+            > "$f" 2>&1 ) &
+        [ $(( k % NG )) -eq 0 ] && wait
+      done
+    done
+  done
+  wait
+  "$PY" - "$OUT" <<'PYEOF' | tee "$OUT/probe.txt"
+import glob, os, re, sys
+out = sys.argv[1]
+rows = []
+for f in sorted(glob.glob(os.path.join(out, "probe_*.log"))):
+    m = re.match(r"probe_(.+)_([^_]+)_(none|side-stream|process)\.log$", os.path.basename(f))
+    if not m:
+        continue
+    res = [l.strip() for l in open(f, errors="replace") if l.startswith("MODCHECK_REPLAY_RESULT=")]
+    rows.append((m.group(1), m.group(2), m.group(3), res[-1] if res else "MODCHECK_REPLAY_RESULT=ERROR (no result line)"))
+for r in rows:
+    print("MODULE_PROBE module=%s variant=%s contend=%s %s" % r)
+def verdict(line):
+    v = re.search(r"MODCHECK_REPLAY_RESULT=(\w+)", line)
+    return v.group(1) if v else "ERROR"
+wrong = []
+for mod in sorted({r[0] for r in rows}):
+    st = {r[2]: verdict(r[3]) for r in rows if r[0] == mod and r[1] == "stock"}
+    if "WRONG" not in st.values():
+        continue
+    gated = "no" if st.get("none") == "WRONG" else "contention"
+    bad_modes = {c for c, v in st.items() if v == "WRONG"}
+    fixed = sorted({r[1] for r in rows if r[0] == mod and r[1] != "stock" and r[2] in bad_modes and verdict(r[3]) == "CLEAN"})
+    nbad = max([int(b) for r in rows if r[0] == mod and r[1] == "stock" for b in re.findall(r"bad=(\d+)/", r[3])] or [0])
+    wrong.append((mod, gated, fixed, nbad))
+wrong.sort(key=lambda w: (w[1] != "no", -w[3]))       # wrong alone first, then the most bad iterations
+if wrong:
+    mod, gated, fixed, _ = wrong[0]
+    print("MODULE_PROBE_RESULT=WRONG module=%s gated=%s%s modules_wrong=%d" % (
+        mod, gated, " fixed_by=" + ",".join(fixed) if fixed else "", len(wrong)))
+elif rows and all(verdict(r[3]) == "CLEAN" for r in rows if r[1] == "stock"):
+    print("MODULE_PROBE_RESULT=CLEAN modules=%d  (every probed module computes right against float64, alone and "
+          "contended: the cause is not in these modules' kernels -- a formula, a setting, data, or another module)"
+          % len({r[0] for r in rows}))
+else:
+    print("MODULE_PROBE_RESULT=ERROR  (a replay gave no verdict: read the probe_*.log files)")
+PYEOF
+  echo "dir=$OUT"
+  exit 0
+fi
 if [ -n "${MODULES:-}" ]; then
   a=${ARMS%% *}; r=${ARMS##* }
   "$PY" "$ND_REPO_HOST/scripts/output_diff.py" --modules "$OUT/$a/modules.jsonl" --modules-ref "$OUT/$r/modules.jsonl" \
