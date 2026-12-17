@@ -400,6 +400,10 @@ def deepen(a):
     log("KERNEL_DEEPEN probe=%s modules=%s gated=%s contend=%s dynamic=%s gpus=%s" % (
         os.path.basename(probe["dir"]), ",".join(mods), res["gated"], contend, int(dynamic), ",".join(map(str, gpus))))
 
+    # wrong only as training compiles it (dynamic shapes): a compiled kernel, whatever GEMMs the module also runs
+    if "dynamic" in (res["gated"] or ""):
+        return deepen_compiled(a, res, probe, mods, contend, dynamic, save)
+
     # 1. which GEMM keys each WRONG capsule dispatches
     t = time.time()
     recs = pool(mods, gpus, lambda m, g: record_keys(capsule_of(probe, m), out, g))
@@ -487,6 +491,11 @@ def deepen(a):
         res["candidates"].setdefault(n, e)
     save()
     summary(res)
+    if not res.get("wrong_kernels"):
+        # every GEMM of the module is right: the wrong kernel is another one (a compiled / Triton kernel beside the
+        # module's Linears, 2026-12-17) -- the kernel diff next
+        log("KERNEL_DEEPEN no WRONG GEMM solution: the kernel diff on the module's other kernels")
+        return deepen_compiled(a, res, probe, mods, contend, dynamic, save)
     return 0
 
 
@@ -622,16 +631,24 @@ def deepen_compiled(a, res, probe, mods, contend, dynamic, save):
         return 0
     cap = capsule_of(probe, mods[0])
     kout = os.path.join(os.path.abspath(a.out), "kdiff")
-    args = os.environ.get("KDIFF_ARGS") or "%s --out %s%s%s%s" % (
-        shlex.quote(cap), kout, " --dynamic" if dynamic else "", " --contend %s" % contend if contend != "none" else "",
-        "".join(" --fix %s" % shlex.quote("%s=%s" % c) for c in parse_cands(a.cands)))
-    rc, txt, secs = sh("python3 %s %s" % (kd, args), None, os.path.join(os.path.abspath(a.out), "kdiff.log"), 3600)
-    lines = [l for l in txt.splitlines() if l.startswith("KERNEL_DIFF")]
-    res["kdiff"] = {"rc": rc, "seconds": round(secs), "lines": lines[-40:], "args": args}
+    # kernel_diff.py: <capsule> --a '<bad env>' --b '<good env>' [--dynamic] [--out dir] -- one diff per fixing
+    # candidate (stock vs that candidate); it records one call, so no contention option
+    cands = parse_cands(a.cands) or [("none", "")]
+    lines, runs = [], []
+    for n, env in cands:
+        args = os.environ.get("KDIFF_ARGS") or "%s --a '' --b %s --out %s%s" % (
+            shlex.quote(cap), shlex.quote(env), os.path.join(kout, n), " --dynamic" if dynamic else "")
+        rc, txt, secs = sh("python3 %s %s" % (kd, args), None, os.path.join(os.path.abspath(a.out), "kdiff_%s.log" % n), 3600)
+        got = [l for l in txt.splitlines() if l.startswith("KERNEL_DIFF")]
+        runs.append({"cand": n, "rc": rc, "seconds": round(secs), "args": args, "lines": got[-40:]})
+        lines += ["[%s] %s" % (n, l) for l in got]
+        if os.environ.get("KDIFF_ARGS"):
+            break
+    res["kdiff"] = runs
     save()
-    for l in lines[-20:]:
+    for l in [l for l in lines if "KERNEL_DIFF_RESULT=" in l or "KERNEL_DIFF_CAT" in l][-12:]:
         log(l)
-    last = next((l for l in reversed(lines) if l.startswith("KERNEL_DIFF_RESULT=")), "no KERNEL_DIFF_RESULT line")
+    last = next((l for l in reversed(lines) if "KERNEL_DIFF_RESULT=" in l), "no KERNEL_DIFF_RESULT line")
     log("KERNEL_DEEPEN_CANDS='%s'" % ";".join("%s=%s" % kv for kv in res["candidates"].items()))
     log("KERNEL_DEEPEN_RESULT=COMPILED kdiff=%s json=%s" % (last, os.path.join(os.path.abspath(a.out), "deepen.json")))
     return 0
