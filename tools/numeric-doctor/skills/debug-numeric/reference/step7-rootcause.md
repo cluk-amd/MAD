@@ -232,6 +232,15 @@ failed on. Ask, in order; answers go in `ROOT_CAUSE.md` (*Defence*):
    axes were reachable -- an axis not tried is not an exclusion; no other arch reachable: step 3's
    `ARCH_DIFF` is the cross-arch evidence.
 
+**A hazard shared with a clean kernel is not exonerated.** For a race (contention-gated, intermittent), a missing
+wait / barrier / fence on a path where LDS or a buffer is reused is a necessary condition, not a sufficient one:
+a sibling kernel with the same skeleton can carry the same hole and never fire, because its tile shape, LDS
+layout or timing never lets the waves overlap there (2026-12-17: a hazard seen in the failing kernel and a clean
+sibling was dropped as "no difference", and the root cause stayed open). Keep such a site as a
+candidate and test it on the failing kernel: the mutation that adds the wait / barrier there (tier 2,
+`step7-recipe-sweep.md`) CLEAN where stock is WRONG at the same power; a growth mutator the tooling cannot apply
+(`PatchError`) leaves it *open*, not excluded -- say so in ROOT_CAUSE.md.
+
 A defence that exists but did not apply is the root cause's real *where* (the condition, the
 missing branch); the mechanism stays as evidence. Budget: one or two loop iterations of reading
 and `gpu_objects.py`; a differential replay is one job per axis.
