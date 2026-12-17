@@ -439,6 +439,30 @@ def main():
             json.dump(card, f, indent=1)
             f.write("\n")
         print("  filled bug.kernel from root_cause.location.kernel: %s" % lk)
+    # a source edit is spelled `file.py:function` -- no directory, no prose after it (2026-12-17: a path prefix
+    # and "(patch: fix/...)" after the name scored DIFFERENT on a right fix): normalised in place, said
+    fixed = []
+    for sect, key in (("fix", "changes"), ("fix", "alternatives"), ("root_cause", "source")):
+        tgt = card.get(sect) or {}
+        if key == "source":
+            tgt = tgt.get("location") or {}
+        vals = tgt.get(key)
+        if not isinstance(vals, list):
+            continue
+        out = []
+        for v in vals:
+            m = re.match(r"\s*(?:[\w.~/-]*/)?([\w.-]+\.py:\w+)\b(.*)$", v) if isinstance(v, str) else None
+            nv = m.group(1) if m else v
+            if nv != v:
+                fixed.append("%s -> %s" % (v, nv))
+            out.append(nv)
+        tgt[key] = out
+    if fixed:
+        with open(path, "w") as f:
+            json.dump(card, f, indent=1)
+            f.write("\n")
+        for x in fixed:
+            print("  spelling: " + x)
     left = problems(card)
     for x in left:
         print("  " + x)
