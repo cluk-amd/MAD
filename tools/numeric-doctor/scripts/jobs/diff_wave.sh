@@ -181,6 +181,9 @@ run_arm() { # run_arm <line> <gpu list>
            --env "ND_DIFF_MODCHECK_MAX=${PROBE_MAX:-6}" --env "ND_DIFF_LOCKSTEP_FROM=${PROBE_FROM:-2}"
            --env ND_DIFF_LOCKSTEP_STEPS=1)
     [ -n "${PROBE_OPS:-}" ] && envs+=(--env "ND_DIFF_OPCHECK=$PROBE_OPS")
+    for v in ND_DIFF_OPCHECK_CAPSULES ND_DIFF_OPCHECK_CAPSULE_MAX ND_DIFF_OPCHECK_MAX ND_DIFF_OPCHECK_SAMPLE; do
+      [ -n "${!v:-}" ] && envs+=(--env "$v=${!v}")
+    done
   fi
   if [ -n "${MODULES:-}" ]; then
     envs+=(--env "ND_DIFF_MODULES=$MODULES")
@@ -238,14 +241,16 @@ for r in recs:
     print("OP_PROBE op=%s step=%s shapes=%s dtype=%s rel=%.3g max_abs=%.3g frac_off=%.3g rows_off=%d/%d%s%s %s" % (
         r["op"], r["step"], r["shapes"], r["dtype"].replace("torch.", ""), r["rel"], r["max_abs"], r["frac_off"],
         r["rows_off"], r["rows"], " (sampled of %d)" % r["rows_total"] if r.get("sampled") else "", where,
-        "WRONG" if wrong else "ok"))
+        "WRONG" if wrong else "ok") + (" capsule=%s" % r["capsule"] if r.get("capsule") else
+                                         " capsule_skipped=%s" % r["capsule_skipped"] if r.get("capsule_skipped") else ""))
     if wrong and (worst is None or r["frac_off"] > worst["frac_off"]):
         worst = r
 if worst:
     print("OP_PROBE_RESULT=WRONG op=%s shapes=%s rel=%.3g frac_off=%.3g rows_off=%d/%d%s" % (
         worst["op"], worst["shapes"], worst["rel"], worst["frac_off"], worst["rows_off"], worst["rows"],
         " first_bad_bytes=%d%s" % (worst["first_bad_bytes"], " near=2^%d" % worst["first_bad_near_pow2"]
-                                   if worst.get("first_bad_near_pow2") else "") if worst.get("first_bad_bytes") is not None else ""))
+                                   if worst.get("first_bad_near_pow2") else "") if worst.get("first_bad_bytes") is not None else "")
+          + (" capsule=%s" % worst["capsule"] if worst.get("capsule") else ""))
 else:
     print("OP_PROBE_RESULT=CLEAN ops=%d" % sum("error" not in r for r in recs))
 PYEOF
