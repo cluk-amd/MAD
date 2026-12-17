@@ -98,7 +98,9 @@ concurrency (2026-12-17: solo 0/100 bit-identical, side-stream 5-9/100 wrong, th
 environment is applied by the replay itself (`ND_DIFF_AUTOCAST=0`, `ND_DIFF_TF32=0`, ...; one it cannot apply says
 `MODCHECK_REPLAY_SWITCH=NOT_APPLICABLE`). Then which kernel: `torch.profiler` around the replay in both images /
 configurations names the GEMM kernels (`step7-case-gemm.md`), and the library's own switches for that kernel family
-are the per-factor experiments.
+are the per-factor experiments. A GEMM module (a Linear) WRONG contended: `scripts/gemm_solution_sweep.py <capsule>
+--contend <the same>` -- one whole-node job pins every key's candidate solutions in turn and names the WRONG set,
+what it shares, and a checked pin file (`step7-case-gemm.md` *Solution sweep*).
 
 Ledger both lines. Then **step 6** packages and verifies it in one job -- never by hand (2026-12-16: a hand-built
 package took 12 min and six retries -- user name, aiter's cache dir, a /tmp docker cannot see):

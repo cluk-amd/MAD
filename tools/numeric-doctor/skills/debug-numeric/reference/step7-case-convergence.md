@@ -39,6 +39,10 @@ also gets the switch as a workaround (`library_env`).
 a 108-min run). List the candidates first (the switch the seeds wave named, the library's own variables for the
 kernel family, a pin of the faulty kernel to a sibling, a code change), then:
 
+* **a GEMM pin**: the solution sweep's pin file (`step7-case-gemm.md` *Solution sweep*; its `SOLSWEEP_PIN_CHECK` is
+  already the reproducer arm) -- the model arm is `ENV_ARMS='pin=<its SOLSWEEP_WORKAROUND variables>'`; not run in
+  step 7? run it now, one job, before any pin by hand;
+
 * **the reproducer, one job**: a loop over the candidates in one `exec.sh`, each its own process (a variable read at
   start-up -- `GPU_MAX_HW_QUEUES`, `HIPBLASLT_*` -- needs its own), the same `--contend` / `--iters`:
   `for c in 'A=' 'hwq=GPU_MAX_HW_QUEUES=1' ...; do env ${c#*=} python3 $ND_REPO/scripts/modcheck_replay.py <capsule>
