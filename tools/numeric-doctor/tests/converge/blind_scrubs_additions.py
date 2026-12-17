@@ -1,4 +1,5 @@
-"""Blind-scrub entries for the convergence validation examples examples/training/qwen_ft_convergence_<x>, to merge into
+"""Blind-scrub entries for the convergence validation examples examples/training/qwen_ft_convergence_<x> (and
+next_item_recommender_convergence), to merge into
 the blind-scrubs `scrubs.py` (nan-doctor repo, .claude/skills/internal/blind-scrubs/): the same dict format as its
 SCRUBS / LEAKS. Paths are relative to the staged copy of tools/numeric-doctor.
 
@@ -93,6 +94,9 @@ SCRUBS = {
         'tree': [('skills/debug-numeric/reference/step2-converge.md',
                   '; the same\nwrong gradient on every replica -> `FIRST ... embed_tokens.weight@shard` on all 8 ranks;',
                   '; the same\nwrong gradient on every replica -> `FIRST` on that tensor on all 8 ranks;')]},
+    # real bug ROCm/hipBLASLt#2299: stores to D past 2 GiB dropped (the scores GEMM of the catalogue softmax). Nothing in
+    # the tree names it; only this file (stubbed) and the expected card (not staged)
+    'next_item_recommender_convergence': {'tree_regex': list(_STUBS)},
     # D1: every rank reads the same data shard
     'qwen_ft_convergence_g': {
         'tree_regex': list(_STUBS),
@@ -112,4 +116,7 @@ LEAKS = {
     'qwen_ft_convergence_f': list(_STUB_LEAKS) + ['embed_tokens.weight@shard` on all 8 ranks',
                                                   "embedding / output weight's gradient x"],
     'qwen_ft_convergence_g': list(_STUB_LEAKS) + ['duplicated shards -> `shared=0..7`', "every rank reads rank 0's"],
+    'next_item_recommender_convergence': ['hipBLASLt#2299', 'issues/2299', 'BufferOOB', 'allocPostLoopSrd',
+                                          'solution 440767', 'drops stores', 'dropped stores', 'past 2 GiB',
+                                          'num_records = 0x80000000'],
 }
