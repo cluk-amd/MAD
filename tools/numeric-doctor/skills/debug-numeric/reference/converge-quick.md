@@ -1,11 +1,11 @@
-# The convergence lane: steps 1-2 and the short finish, one file
+# The convergence lane: hypotheses first, one round of decisive tests, then the short finish or the kernel
 
 Read instead of `step1-ask.md` when the request is a **convergence gap** -- no NaN, no spike, the run converges
 worse than a reference -- and the run fits one node (each arm <= 8 GPUs). It replaces `step1-ask.md`, `env.md`,
 `step1-priors.md` and `step1-converge.md` for that case. Read the full file instead, and only it, when you meet:
 an `image:` reference (`step1-converge.md`), a multi-node run or a launcher that is not a container around one
 command (`step1-ask.md`), `<PRIORS>` other than none (`step1-priors.md`), a runtime failure (`env-runtime.md`), or
-any seeds-wave result other than the two below (`step2-converge.md`). Ask the user only `<RUN_SCRIPT>` and
+no hypothesis left after step 3 (`step2-converge.md`: the statistical ladder). Ask the user only `<RUN_SCRIPT>` and
 `<REFERENCE>` (what it converges worse than) if the request lacks them; every other setting is its default.
 
 ## 1. Set up (three calls)
@@ -37,35 +37,85 @@ nd submit --name prep --gpus 1 -- exec.sh -- '<preparation, if any>; python3 -m 
 Ledger the profile line, the unwrapped command, and the device line of `gpu_check` (`nd wait prep --max 240`).
 
 **Source suspects.** `SOURCE_SUSPECT <file>:<line> kind=... cond=<guard> | <line>` lists the lines of the run's
-own code that change numbers outside the libraries. Read each hit's function (a window, not the file): a line
-that runs differently in A and in REF (its guard: a flag A sets, a default, the backend A uses) and changes a
-value the model trains on is a **suspect** -- ledger it (file:line, what it does). Each suspect gets an arm that
-turns it off: `ARGS_ARMS='<name>=<the flag that disables it>'`, or, with no flag, a patched copy of the script's
-directory under `<ARTIFACT_DIR>/suspects/<name>/` with that line disabled and `CMD_ARMS='<name>=<A's command on
-the copy>'`. At most 3. `$LG end step1`.
+own code that change numbers outside the libraries. Read each hit's function (a window, not the file). `$LG end step1`.
 
-## 2. The seeds wave (one job)
+## 2. Hypotheses first (no GPU)
+
+The reference says what differs between A and REF; that difference is the bisection. Before any wave, write 1-3
+ranked hypotheses -- each a component that differs, and its cheapest decisive test -- and ledger them
+(`$LG note step2 "H1: <component> -- <why> -- test: <..>"`). Read the script around what differs:
+
+| hypothesis | where it comes from | decisive test |
+|---|---|---|
+| **a line / setting** of the run's code computes something REF's configuration does not | a source suspect whose guard is A's setting; a `run_diff.py` config value | its arm in the seeds wave: `ARGS_ARMS='<name>=<the flag that disables it>'`, or a patched copy of the script's dir under `<ARTIFACT_DIR>/suspects/<name>/` and `CMD_ARMS='<name>=<A's command on the copy>'` |
+| **a module computes wrong** in A: a kernel / library / implementation REF does not use -- an attention backend or its kernel options, a BLAS library or its version (an image reference), a precision / quantisation recipe, a compiled or fused module | the reference's difference names the component; the modules that run it are the suspects | the **module probe** (below): those modules replayed against float64, alone and contended, per variant |
+| **run-to-run nondeterminism** in A (the user says the curve changes with the same seed) | the request; a same-seed repeat | the probe's contended replays; the seeds wave's same-seed repeat |
+
+## 3. The decisive tests (one round: both jobs at once)
+
+**The module probe** -- A alone, a short run (`--steps <PROBE_FROM + 4>` or the trainer's equivalent), the
+suspected modules captured at one step and each replayed `PROBE_ITERS` times against float64, alone and under
+contention (`PROBE_CONTEND`, default `none side-stream`), once per `PROBE_ENV` variant (REF's environment when it
+is one, a workaround you suspect). One job, about a minute of GPU:
 
 ```bash
-$LG start step2
+CMD='<A command, short>' PROBE='<regex on module names: the suspects, e.g. ^layers\.0\.(attn|mlp)>' PROBE_ITERS=200 \
+  [PROBE_ENV='<name>=<VAR=V ...>;...'] [GPUS_PER_RUN=..] \
+  ND_ENV=<ARTIFACT_DIR>/env.sh nd submit --name probe --gpus 8 --exclusive --step step2 --wait 200 -- diff_wave.sh
+# MODULE_PROBE module=<m> variant=<v> contend=<c> MODCHECK_REPLAY_RESULT=<WRONG|CLEAN> bad=<k>/<N> worst=<rel> result=<r>
+# MODULE_PROBE_RESULT=WRONG module=<m> gated=<no|contention> [fixed_by=<variants>] | CLEAN modules=<n> | NO_CAPSULES
+```
+
+**An op outside every module** -- a loss, a custom `autograd.Function`, a functional helper in the training loop
+(the probe hooks module calls only): add `PROBE_OPS='aten\.(mm|addmm|bmm|baddbmm)'` -- every such GEMM in the
+probed step is recomputed in float64 in the run (`OP_PROBE op=... shapes=... rel=.. frac_off=.. rows_off=k/rows
+<WRONG|ok>`, `OP_PROBE_RESULT=WRONG|CLEAN`; `rows_off` = whole rows wrong: a store or a bound, not rounding). A
+fault that needs contention may not fire in that one step; the module replay's `--contend` is its test.
+
+Module names are the model's (`named_modules()`: read them from the script's class; a wrapper prefix such as
+`_orig_mod.` / `module.` is part of the name). `NO_CAPSULES`: nothing matched or the run ended before
+`PROBE_FROM` (2) -- fix the regex / steps, once.
+
+**The seeds wave** -- proves the gap on the model and tests the line / setting hypotheses; submit it in the same
+call as the probe:
+
+```bash
 CMD='<A command>' SEEDS=3 ARMS='A REF' GPUS_PER_RUN=<GPUs one run uses: 8 for a torchrun of 8> \
   [SETS='VAR=VALUE'] [REF_ARGS='...' REF_PLAIN=1] [MIN_EFFECT='gnorm=<the reported gap / 2>' when it is under 10% gnorm / 1% loss] \
-  [ARGS_ARMS='<name>=<args>'] [CMD_ARMS='<name>=<command>'] [CURVES=log LOGRE='loss=<regex (step, value)>'] \
+  [ARGS_ARMS='<name>=<args>'] [CMD_ARMS='<name>=<command>'] [ENV_ARMS='<name>=<VAR=V ...>'] \
+  [CURVES=log LOGRE='loss=<regex (step, value)>'] \
   ND_ENV=<ARTIFACT_DIR>/env.sh nd submit --name converge --gpus 8 --exclusive --step step2 --wait 200 -- diff_wave.sh
-ND_ENV=<ARTIFACT_DIR>/env.sh nd wait converge --max 240     # repeat until DONE
-# last line: CONVERGE_WAVE_RESULT=<verdict> switch=<s|-> dir=<ARTIFACT_DIR>/diff/<job> [same_seed=...]
+ND_ENV=<ARTIFACT_DIR>/env.sh nd wait probe converge --max 240     # repeat until both are DONE
+# CONVERGE_WAVE_RESULT=<verdict> switch=<s|-> dir=<ARTIFACT_DIR>/diff/<job> [same_seed=...]
 ```
 
 `CURVES=log` when the trainer prints its loss but never calls `clip_grad_norm_` or a scalar `backward()` the tap
-sees (Megatron, a custom loop); `LOGRE` a regex with groups (step, value), one per metric line. Leave `PAIRED`
-unset: a `NOISE_TOO_HIGH` is re-judged in the other pairing mode by the wave itself (`CONVERGE_REJUDGED`) -- no
-hand re-judging, no second wave for it. Ledger the result line and `grep CONVERGE_ <dir>/curve.txt`. `$LG end step2`.
+sees (Megatron, a custom loop). Leave `PAIRED` unset (the wave re-judges a `NOISE_TOO_HIGH` itself). Ledger both
+result lines. `$LG end step2`.
 
-| result | next |
-|---|---|
-| `DIVERGE switch=<suspect>` (its `CONVERGE_ARM name=<suspect>` not `DIVERGE`, `vs_a=DIVERGE`) | the cause is that line: the short finish below |
-| `DIVERGE switch=<a catalogue switch>` with a `config:` REF that is one environment value | the cause is that setting: the short finish with `--component model_config --verdict none --fix-kind config_change --change VAR=VALUE` -- unless the switch names a library kernel path (BLAS, attention, TF32, TE): then `step2-converge.md` *Locate* |
-| anything else (`SAME`, `NOISE_TOO_HIGH`, `DIVERGE switch=NONE_SINGLE` / `-`, `CONVERGE_NONDETERMINISTIC`, `NO_OUTPUTS`) | read `step2-converge.md` and go on from its table |
+| result | the cause | next |
+|---|---|---|
+| seeds `DIVERGE switch=<suspect>` (its `CONVERGE_ARM` not `DIVERGE`, `vs_a=DIVERGE`) | that line / setting | the short finish below |
+| seeds `DIVERGE switch=<a catalogue switch>`, a `config:` REF that is one environment value, probe `CLEAN` | that setting | the short finish with `--component model_config --verdict none --fix-kind config_change --change VAR=VALUE` |
+| probe `WRONG module=<m> gated=no` | `<m>`'s kernel computes wrong on every call | its capsule is the reproducer (`<ARTIFACT_DIR>/diff/<job>/A/modcheck_<m>.pt`); the kernel case: a GEMM (`step7-case-gemm.md`), a compiled / Triton kernel (`step7-case-compiled.md`), a library recipe (TE, aiter): its source; then step 8 (`step7-case-convergence.md` *Step 8*: every candidate in one job) |
+| probe `WRONG module=<m> gated=contention` | a race in `<m>`'s kernel, needing concurrent GPU work | as above, the replay always `--contend`; a GEMM: the solution sweep, then the patch sweep's barrier mutators (`step7-recipe-sweep.md`); `fixed_by=` are the first fix candidates |
+| `OP_PROBE_RESULT=WRONG op=<op> shapes=<..>` | that library call computes wrong (`rows_off` > 0: rows never written or written wrong -- a store / bound fault) | the op's library: a GEMM -> `step7-case-gemm.md` (which solution: the solution sweep); then step 8 |
+| no hypothesis survives (probe `CLEAN`, no suspect closes the gap, or `CONVERGE_NONDETERMINISTIC` unexplained) | not where you looked | **the survey** below -- measurements that make new hypotheses |
+
+## 4. The survey: when the first hypotheses fail
+
+Measure broadly, once, to make new hypotheses -- two jobs at once, then back to step 3 with what they name (at
+most two rounds; then `step2-converge.md`'s statistical ladder: Locate, lockstep):
+
+* **the wide probe**: `PROBE='.' PROBE_MAX=12 PROBE_OPS='aten\.(mm|addmm|bmm|baddbmm)'` -- every module with
+  parameters and every GEMM, alone and contended;
+* **the catalogue + Locate wave**: `SEEDS=3` with the catalogue's switches (`EXTRA=train` and what `run_diff.py`
+  names) -- the switch that closes the gap names a component family; then one `TELEMETRY=1 ARMS='A A2 REF'` short
+  wave (`step2-converge.md` *Locate*): the first tensor / phase that leaves REF (`INTERMITTENT`: a race; `GLOBAL
+  phase=fwd first=<m>`: a formula / implementation; `TELEMETRY_HPARAM`: a schedule; `TELEMETRY_DATA`: data).
+
+Each finding becomes a hypothesis with its decisive test (a named module -> the probe on it; a switch family -> its
+modules; a library version (`run_diff.py`) -> the probe in both images via `ND_ENV`).
 
 ## The short finish (one call, steps 3-9)
 

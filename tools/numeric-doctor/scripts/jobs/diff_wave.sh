@@ -46,6 +46,10 @@
 #   MODULE_PROBE module=<m> variant=<stock|name> contend=<c> MODCHECK_REPLAY_RESULT=<WRONG|CLEAN> bad=<k>/<N> ...
 #   MODULE_PROBE_RESULT=WRONG module=<m> gated=<no|contention> [fixed_by=<variant,..>] | CLEAN modules=<n> | NO_CAPSULES
 #
+# PROBE_OPS=<regex on aten op names, e.g. 'aten\.(mm|addmm|bmm)'> adds the op check (scripts/diff_tap/nd_opcheck.py):
+# GEMM-family calls OUTSIDE any module (a loss, a custom autograd.Function) recomputed in float64 in the run --
+#   OP_PROBE op=<..> shapes=<..> rel=<..> frac_off=<..> rows_off=<k>/<rows> <WRONG|ok>;  OP_PROBE_RESULT=WRONG|CLEAN
+#
 # Several ranks per arm (GPUS_PER_RUN=8, CMD = torchrun ...): every rank writes its own telemetry; the comparison runs per
 # rank (TELEMETRY_RESULT[rank k]), plus each arm's data sharing / replica agreement (telemetry_compare.py --replicas);
 # COLLCHECK=1 checks every collective in the window from the ranks' records (collcheck_compare.py: COLLCHECK_RESULT).
@@ -173,6 +177,7 @@ run_arm() { # run_arm <line> <gpu list>
     envs+=(--env "ND_DIFF_TELEMETRY=1000000000" --env ND_DIFF_TELEMETRY_ACT=0 --env "ND_DIFF_MODCHECK=$PROBE"
            --env "ND_DIFF_MODCHECK_MAX=${PROBE_MAX:-6}" --env "ND_DIFF_LOCKSTEP_FROM=${PROBE_FROM:-2}"
            --env ND_DIFF_LOCKSTEP_STEPS=1)
+    [ -n "${PROBE_OPS:-}" ] && envs+=(--env "ND_DIFF_OPCHECK=$PROBE_OPS")
   fi
   if [ -n "${MODULES:-}" ]; then
     envs+=(--env "ND_DIFF_MODULES=$MODULES")
@@ -205,7 +210,30 @@ done
 
 if [ -n "${PROBE:-}" ]; then
   mapfile -t CAPS < <(ls "$OUT"/A/modcheck_*.pt 2>/dev/null | grep -v '\.r[0-9]*\.pt$')
-  [ "${#CAPS[@]}" -gt 0 ] || { echo "MODULE_PROBE_RESULT=NO_CAPSULES dir=$OUT  (no module matched PROBE='$PROBE' at step"\
+  if [ -s "$OUT/A/opcheck.jsonl" ]; then   # ops outside every module (PROBE_OPS): judged in the run itself
+    "$PY" - "$OUT/A/opcheck.jsonl" <<'PYEOF' | tee "$OUT/opprobe.txt"
+import json, sys
+recs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+floor = {"torch.bfloat16": 0.02, "torch.float16": 0.005}
+worst = None
+for r in recs:
+    if "error" in r:
+        print("OP_PROBE op=%s ERROR %s" % (r["op"], r["error"]))
+        continue
+    wrong = r["rel"] > floor.get(r["dtype"], 1e-4) or r["frac_off"] > 1e-4
+    print("OP_PROBE op=%s step=%s shapes=%s dtype=%s rel=%.3g max_abs=%.3g frac_off=%.3g rows_off=%d/%d %s" % (
+        r["op"], r["step"], r["shapes"], r["dtype"].replace("torch.", ""), r["rel"], r["max_abs"], r["frac_off"],
+        r["rows_off"], r["rows"], "WRONG" if wrong else "ok"))
+    if wrong and (worst is None or r["frac_off"] > worst["frac_off"]):
+        worst = r
+if worst:
+    print("OP_PROBE_RESULT=WRONG op=%s shapes=%s rel=%.3g frac_off=%.3g rows_off=%d/%d" % (
+        worst["op"], worst["shapes"], worst["rel"], worst["frac_off"], worst["rows_off"], worst["rows"]))
+else:
+    print("OP_PROBE_RESULT=CLEAN ops=%d" % sum("error" not in r for r in recs))
+PYEOF
+  fi
+  [ "${#CAPS[@]}" -gt 0 ] || [ -s "$OUT/A/opcheck.jsonl" ] || { echo "MODULE_PROBE_RESULT=NO_CAPSULES dir=$OUT  (no module matched PROBE='$PROBE' at step"\
     "${PROBE_FROM:-2}, or the run ended first -- read $OUT/A.log: '[diff-tap] module check on ...')"; exit 0; }
   variants=("stock|")
   if [ -n "${PROBE_ENV:-}" ]; then IFS=';' read -r -a _pe <<< "$PROBE_ENV"; for x in "${_pe[@]}"; do [ -n "$x" ] && n_=${x%%=*} && variants+=("${n_//_/-}|${x#*=}"); done; fi
@@ -250,7 +278,9 @@ for mod in sorted({r[0] for r in rows}):
     nbad = max([int(b) for r in rows if r[0] == mod and r[1] == "stock" for b in re.findall(r"bad=(\d+)/", r[3])] or [0])
     wrong.append((mod, gated, fixed, nbad))
 wrong.sort(key=lambda w: (w[1] != "no", -w[3]))       # wrong alone first, then the most bad iterations
-if wrong:
+if not rows:
+    print("MODULE_PROBE_RESULT=NONE  (no module captured -- the op check above, if any, is the result)")
+elif wrong:
     mod, gated, fixed, _ = wrong[0]
     print("MODULE_PROBE_RESULT=WRONG module=%s gated=%s%s modules_wrong=%d" % (
         mod, gated, " fixed_by=" + ",".join(fixed) if fixed else "", len(wrong)))
