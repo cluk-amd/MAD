@@ -282,7 +282,7 @@ case $sub in
         [ $rc = 0 ] || exit 1
       fi
     fi
-    printf 'id=%s\nlog=%s\njob=%s\nnodes=%s\nsubmitted=%s\n' "$id" "$log" "$job $*" "$nodes" "$(date -Is)" > "$jd/$name.job"
+    printf 'id=%s\nlog=%s\njob=%s\nnodes=%s\nsubmitted=%s\nstep=%s\n' "$id" "$log" "$job $*" "$nodes" "$(date -Is)" "$step" > "$jd/$name.job"
     if [ -n "$step" ] && [ -f "$ND_ART_HOST/ledger.md" ]; then
       for d in $ND_PYDIRS; do
         [ -f "$ND_REPO_HOST/$d/ledger.py" ] && { python3 "$ND_REPO_HOST/$d/ledger.py" "$ND_ART_HOST/ledger.md" job "$step" "${id#*:}" "$name"; break; }
@@ -429,6 +429,20 @@ case $sub in
           exit 4
         fi
         if [ -n "$log" ] && [ -f "$log" ]; then tail -n $([ $rc = 3 ] && echo 1 || echo 3) "$log"; fi
+        # a finished --step job writes its own result line to the ledger, once: the agent need not copy it there
+        # (2026-12-17: ledger notes re-typing result lines were a large share of a hard run's output tokens)
+        jf=$(nd_jobs_dir)/$1.job; stp=$(sed -n 's/^step=//p' "$jf" 2>/dev/null)
+        if [ $rc != 3 ] && [ -n "$stp" ] && [ -n "$log" ] && [ -f "$log" ] && ! grep -q '^ledgered=' "$jf" 2>/dev/null \
+           && [ -f "${ND_ART_HOST:-/nonexistent}/ledger.md" ]; then
+          res=$(grep -E '^[A-Z][A-Z_]*_RESULT=' "$log" | tail -n 1)
+          if [ -n "$res" ]; then
+            for d in $ND_PYDIRS; do
+              [ -f "$ND_REPO_HOST/$d/ledger.py" ] && { python3 "$ND_REPO_HOST/$d/ledger.py" "$ND_ART_HOST/ledger.md" note "$stp" \
+                "job ${id#*:} $1: ${res:0:400}" >/dev/null 2>&1; break; }
+            done
+            echo "ledgered=$(date -Is)" >> "$jf"; echo "LEDGERED $stp: ${res:0:120}"
+          fi
+        fi
         # Still running but silent: a job on a bad node printed nothing for 13 min after its banner
         # while the same job elsewhere went on within seconds (2026-11-20, c15-18).  Said, not acted on:
         # some phases (a long compile, a quiet sweep tier) are silent by design.
