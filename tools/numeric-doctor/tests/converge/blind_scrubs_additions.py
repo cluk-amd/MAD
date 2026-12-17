@@ -124,6 +124,6 @@ LEAKS = {
                               '233970', 'triton#12496', 'torchtitan#3896', 'op_sel:[0,1]', 'v_pk_mul_f32',
                               'packed_lm_convergence.json'],
     'next_item_recommender_convergence': ['hipBLASLt#2299', 'issues/2299', 'BufferOOB', 'allocPostLoopSrd',
-                                          'solution 440767', 'drops stores', 'dropped stores', 'past 2 GiB',
+                                          'solution 440767', 'drops stores', 'past 2 GiB',
                                           'num_records = 0x80000000'],
 }
