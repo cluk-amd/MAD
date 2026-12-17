@@ -424,7 +424,8 @@ def find_library_dir(explicit):
     # pip ROCm SDK wheels (vllm/vllm-openai-rocm v0.33, the torchtitan image): the library sits in
     # _rocm_sdk_libraries, and torch in /usr/local/lib/python3.x/{site,dist}-packages -- neither was
     # searched, so a Tensile target there failed "cannot prepare" (2026-11-20/21)
-    for pre in ("/usr/local/lib", "/usr/lib"):
+    # rocm/pytorch 7.14.1 keeps its python environment in /opt/venv (2026-12-17): the interpreter's own prefix
+    for pre in (os.path.join(sys.prefix, "lib"), "/usr/local/lib", "/usr/lib", "/opt/venv/lib"):
         for pk in ("site-packages", "dist-packages"):
             cands += sorted(glob.glob("%s/python3*/%s/_rocm_sdk_libraries*/lib/hipblaslt/library" % (pre, pk)))
             cands += sorted(glob.glob("%s/python3*/%s/torch/lib/hipblaslt/library" % (pre, pk)))

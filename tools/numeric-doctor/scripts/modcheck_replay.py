@@ -31,7 +31,8 @@ Per result (out, grad_in<i>, grad.<param>):
   MODCHECK_REPLAY result=<r> rel=<median> min=<..> max=<..> bad=<k>/<N> identical=<n>/<N> capture=<rel in the model
                   run> consistency=<mean cosine of each iteration's error with the first's> maxabs=<worst |err|>
                   worst_idx=<flat indices of the worst elements of the worst iteration>
-and per bad iteration `MODCHECK_REPLAY_ITER i=<n> <result>=<rel> ...`. Last line:
+and per bad iteration `MODCHECK_REPLAY_ITER i=<n> <result>=<rel> ...`. --results R[,R]: the verdict counts only
+those results (a module with several kernels, swept one kernel at a time: score the result it produces). Last line:
   MODCHECK_REPLAY_RESULT=<WRONG|CLEAN> bad=<k>/<N> worst=<rel> result=<r> floor=<..> module=<m> contend=<c> ...
 
 An iteration is bad when one of its results is off the float64 reference by more than the result's floor:
@@ -338,6 +339,8 @@ def main(argv=None):
     p.add_argument("--contend", choices=("none", "side-stream", "process"),
                    default=os.environ.get("ND_MODCHECK_CONTEND") or "none")
     p.add_argument("--contend-with", metavar="CMD", help="a co-tenant shell command instead of the built-in load")
+    p.add_argument("--results", metavar="R[,R]", help="judge only these results (out, grad_in0, grad.weight, ...) for "
+                   "the verdict -- the one a kernel under a mutation sweep produces; all are still printed")
     p.add_argument("--contend-warmup", type=float, default=120.0)
     p.add_argument("--load-process", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--module-src", action="store_true", help="print the capsule's module file and class, and exit")
@@ -386,12 +389,21 @@ def main(argv=None):
         dt = time.time() - t0
         label = c.label()
     rows, bad_any = {}, [False] * a.iters
+    scored = set(r.strip() for r in (a.results or "").split(",") if r.strip())
+    if scored - set(stats):
+        print("MODCHECK_REPLAY --results: no result %s (have: %s)" % (
+            ",".join(sorted(scored - set(stats))), ",".join(stats)))
+        print("MODCHECK_REPLAY_RESULT=ERROR bad=0/0 worst=nan result=- (unknown --results) module=%s"
+              % rec["module_name"])
+        return 1
+    if scored:
+        print("MODCHECK_REPLAY judged on %s only (--results)" % ",".join(sorted(scored)))
     for k, st in stats.items():
         if not st.rels:
             continue
         flags = judge(st.rels, floor, a.ratio, use_min=a.ref_rel is None)
         for i, f in enumerate(flags):
-            if f and i < len(bad_any):
+            if f and i < len(bad_any) and (not scored or k in scored):
                 bad_any[i] = True
         rs = sorted(st.rels)
         cos = st.cos[1:]
@@ -411,7 +423,7 @@ def main(argv=None):
         print("MODCHECK_REPLAY_RESULT=ERROR bad=0/0 worst=nan result=- (no result to compare) module=%s"
               % rec["module_name"])
         return 1
-    worst = max(rows, key=lambda k: rows[k]["hi"])
+    worst = max([k for k in rows if not scored or k in scored] or rows, key=lambda k: rows[k]["hi"])
     k_bad = sum(bad_any)
     verdict = "WRONG" if k_bad else "CLEAN"
     if not k_bad and label.endswith("-failed"):

@@ -7,6 +7,7 @@
   median rel is clean; a clean module is CLEAN bad=0/N; a deterministic fault is WRONG in every iteration;
 - the judge's rule on scalars (a small hit 4x the call's rounding, a NaN, a floor);
 - switches: ND_DIFF_AUTOCAST=0 is applied (the call in fp32: rel ~1e-7), ND_DIFF_OPTIM is reported NOT_APPLICABLE;
+- --results: only the named results count for the verdict; an unknown name is ERROR;
 - --contend on a CPU device: no contention possible -> the CLEAN turns ERROR (never a solo replay read as clean);
 - the curve tap (sitecustomize.py step tap): every step's loss / gnorm record in order, the values the script saw,
   and no host read per step (the Tensor.item / tolist calls during training: one per ND_DIFF_FLUSH steps).
@@ -128,6 +129,11 @@ def main():
           last.startswith("MODCHECK_REPLAY_RESULT=CLEAN bad=0/5 ") and "identical=5/5" in out, out)
     last, out = replay(biased, "--iters", "5")
     check("deterministic fault: WRONG bad=5/5", last.startswith("MODCHECK_REPLAY_RESULT=WRONG bad=5/5 "), out)
+    last, out = replay(biased, "--iters", "5", "--results", "grad.weight,grad_in0")
+    check("--results: the verdict counts only the named results (the bias is in out alone: CLEAN)",
+          last.startswith("MODCHECK_REPLAY_RESULT=CLEAN bad=0/5 ") and "judged on grad.weight,grad_in0 only" in out, out)
+    last, out = replay(biased, "--iters", "2", "--results", "grad.nope")
+    check("--results naming no result: ERROR", last.startswith("MODCHECK_REPLAY_RESULT=ERROR"), out)
     last, out = replay(ac, "--iters", "3")
     rel_ac = float(last.split(" worst=")[1].split()[0])
     last0, out0 = replay(ac, "--iters", "3", ND_DIFF_AUTOCAST="0")
