@@ -39,6 +39,10 @@ An iteration is bad when one of its results is off the float64 reference by more
 --floor (default by the run's autocast dtype: bf16 0.02, fp16 / fp32 0.005; with --ref-rel: --ratio x that rel, a
 number from a replay in the good configuration) -- or by more than --ratio x the result's best iteration and
 --floor / 10 (a race's small hit: 0.0076 where the call's rounding is 0.0019). WRONG when any iteration is bad.
+OP CAPSULES (opcheck_<op>_<i>.pt, scripts/diff_tap/nd_opcheck.py: one GEMM-family call outside every module) are
+replayed by scripts/op_replay.py (same arguments, same output lines; judged on the op check's float64 rows, an out=
+tensor NaN-filled before each call unless --no-poison).
+
 Memory: per iteration only scalars are kept (rel, max |err|, count of elements off by more than floor x max|ref|,
 the worst few elements of the worst iteration), plus the first iteration's results (bitwise identity, consistency).
 """
@@ -158,8 +162,20 @@ def apply_switches(torch, rec, applied):
         print("MODCHECK_REPLAY switch SDPA -> math only (ND_DIFF_SDPA=math)")
 
 
+def _op():
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import op_replay
+    return op_replay
+
+
+def is_op(rec):
+    return isinstance(rec, dict) and rec.get("kind") == "op"
+
+
 def prepare(torch, rec, dev):
     """The call's module, inputs and grad_output on the device, once (not per iteration)."""
+    if is_op(rec):
+        return _op().prepare(torch, rec, dev)
     m = rec["module"].to(dev)
     def _dev(x):
         if torch.is_tensor(x):
@@ -180,6 +196,8 @@ def prepare(torch, rec, dev):
 
 
 def run(torch, rec, dev, prep=None):
+    if is_op(rec):
+        return _op().run(torch, rec, dev, prep)
     m, ins0, gout = prep or prepare(torch, rec, dev)
     m.zero_grad(set_to_none=True)          # every iteration starts clean: parameter gradients accumulate
     ins = [x.detach().requires_grad_(True) if torch.is_tensor(x) and x.is_floating_point() else x for x in ins0]
@@ -398,6 +416,8 @@ def main(argv=None):
     p.add_argument("--contend-warmup", type=float, default=120.0)
     p.add_argument("--load-process", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--module-src", action="store_true", help="print the capsule's module file and class, and exit")
+    p.add_argument("--no-poison", action="store_true", help="op capsule: do not NaN-fill the out= tensor before each "
+                   "call")
     a = p.parse_args(argv)
     if a.load_process:
         load_process(a.device)
@@ -416,9 +436,12 @@ def main(argv=None):
             torch._dynamo.config.automatic_dynamic_shapes = True
         except Exception as e:                    # noqa: BLE001
             print("modcheck_replay: --dynamic not applied: %r" % (e,))
-    _model_src(a.capsule)
+    if not os.path.basename(a.capsule).startswith("opcheck_"):     # an op capsule holds no model class
+        _model_src(a.capsule)
     rec = torch.load(a.capsule, map_location="cpu", weights_only=False)
     applied, na = switches()
+    if is_op(rec):
+        return _op().replay(torch, rec, a, dev, applied, na)
     for s in na:
         print("MODCHECK_REPLAY_SWITCH=NOT_APPLICABLE %s (no meaning for one module call: a CLEAN replay with it "
               "says nothing about the switch)" % s)

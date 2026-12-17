@@ -8,7 +8,9 @@
 Run it in the model's image on a whole node (`nd submit --name solsweep -- exec.sh -- 'python3
 $ND_REPO/scripts/gemm_solution_sweep.py <capsule> --contend side-stream'`): candidates run one process per GPU,
 all GPUs at once. Takes a module-check capsule (scripts/diff_tap/nd_lockstep.py; replayed by
-scripts/modcheck_replay.py, whose --contend / --iters / judge it uses unchanged).
+scripts/modcheck_replay.py, whose --contend / --iters / judge it uses unchanged). An op capsule
+(opcheck_<op>_<i>.pt: one GEMM-family call outside every module, scripts/diff_tap/nd_opcheck.py) is taken the same
+way: its one key, judged by scripts/op_replay.py on the op check's float64 rows.
 
 1. RECORD: one call of the module under PyTorch TunableOp (PYTORCH_TUNABLEOP_ENABLED=1, TUNING=0,
    RECORD_UNTUNED=1): its GEMM keys as TunableOp names them (`GemmTunableOp_BFloat16_NT,nt_<m>_<n>_<k>_ld_...`),
@@ -488,7 +490,8 @@ def worker(argv):
     import torch
     if argv[0] == "once":
         cap, info = argv[1], argv[2]
-        mr._model_src(cap)
+        if not os.path.basename(cap).startswith("opcheck_"):       # an op capsule holds no model class
+            mr._model_src(cap)
         rec = torch.load(cap, map_location="cpu", weights_only=False)
         prep = mr.prepare(torch, rec, "cuda")
         mr.run(torch, rec, "cuda", prep)

@@ -65,7 +65,7 @@ CURVE = ("CONVERGE_ARM name=pin verdict=SAME metric=loss runs=3/3 vs_a=DIVERGE+\
          "CONVERGE_RESULT=DIVERGE metric=loss at=300 direction=+ gap=+0.02 p=0.001 runs=3/3\n")
 
 
-def run(probe=PROBE, fx=None, curve=CURVE, extra=(), wave=True):
+def run(probe=PROBE, fx=None, curve=CURVE, extra=(), wave=True, opprobe=None, dp=None):
     d = tempfile.mkdtemp()
     art = os.path.join(d, "art")
     pd = os.path.join(art, "diff", "1")
@@ -74,7 +74,10 @@ def run(probe=PROBE, fx=None, curve=CURVE, extra=(), wave=True):
     os.makedirs(wd)
     open(os.path.join(art, "ledger.md"), "w").write("")
     open(os.path.join(pd, "probe.txt"), "w").write(probe)
-    json.dump(deepen(art), open(os.path.join(pd, "deepen.json"), "w"))
+    if opprobe:
+        open(os.path.join(pd, "opprobe.txt"), "w").write(opprobe)
+        open(os.path.join(pd, "A", "opcheck_mm_0.pt"), "w").write("")
+    json.dump(dp or deepen(art), open(os.path.join(pd, "deepen.json"), "w"))
     json.dump(fx or fixjson(), open(os.path.join(pd, "fix.json"), "w"))
     open(os.path.join(wd, "curve.txt"), "w").write(curve)
     args = [sys.executable, S, art, "--probe", pd, "--fix", os.path.join(pd, "fix.json"), "--deepen",
@@ -156,6 +159,34 @@ art, last = run(extra=["--kernel", "Gemm_Hipblaslt_4242 (the NT default)"])
 c = json.load(open(os.path.join(art, "result.json"))) if last.startswith("KERNEL_FINISH=DONE") else {}
 if (c.get("root_cause") or {}).get("location", {}).get("kernel") != "hipblaslt solution 4242":
     fails.append("--kernel spelling: %s" % last)
+
+# the op case: the module probe CLEAN, the op check WRONG at a bound, its op capsule the reproducer, the pin shipped
+OPKEY = "GemmTunableOp_BFloat16_TN,tn_4096_256_64_ld_64_64_4096"
+dpo = {"modules": ["opcheck_mm_0"], "contend": "none", "dynamic": False,
+       "op": {"op": "aten.mm.out", "near": "2^31", "first_bad_bytes": "2147516416", "key": OPKEY, "sol": 7777,
+              "kernel": "Cijk_Alik_Bljk_MT128x128x32", "capsule": "/p/A/opcheck_mm_0.pt"},
+       "sweeps": [{"module": "opcheck_mm_0", "keys": [OPKEY], "out": "/x", "result": "SOLSWEEP_RESULT=WRONG_SET n=2 "
+                   "sols=7777,7778 common=MT128x128x32 families=- shared=- clean_pin=TN:6666 pin_file=/x/p.csv"}],
+       "pins": [{"key": OPKEY, "sol": "Gemm_Hipblaslt_6666", "default": 7777}],
+       "wrong_kernels": [{"key": OPKEY, "op": OPKEY.split(",")[0], "sol": 7777, "kernel": "Cijk_Alik_Bljk_MT128x128x32",
+                          "bad": 20, "n": 20, "nondet": 0, "results": ["out"], "module": "opcheck_mm_0"}],
+       "patch": [{"key": OPKEY, "sol": 7777, "rows": [], "minimal": [], "skipped": "deterministic bound"}],
+       "candidates": {"pin": "PYTORCH_TUNABLEOP_ENABLED=1 PYTORCH_TUNABLEOP_TUNING=0 PYTORCH_TUNABLEOP_FILENAME=/x/k.csv"}}
+fxo = {"modules": ["opcheck_mm_0"], "contend": "none", "iters": 600, "candidates": dpo["candidates"],
+       "rows": [{"cand": "stock", "module": "opcheck_mm_0", "bad": 600, "n": 600, "verdict": "WRONG"},
+                {"cand": "pin", "module": "opcheck_mm_0", "bad": 0, "n": 600, "verdict": "CLEAN"}],
+       "reproduces": ["opcheck_mm_0"], "package": {"result": "WRONG", "validate": "PASS", "tarball": "/art/repro-op-mm_0.tar.gz",
+                                                   "sha256": "cd" * 32, "size": 10, "module": "opcheck_mm_0"}}
+art, last = run(probe="MODULE_PROBE_RESULT=CLEAN modules=2\n", opprobe="OP_PROBE_RESULT=WRONG op=aten.mm.out "
+                "shapes=[[256, 64], [64, 4096]] rel=0.4 frac_off=0.2 rows_off=17/78 first_bad_bytes=2147516416 near=2^31\n",
+                fx=fxo, dp=dpo, curve="CONVERGE_ARM name=pin verdict=SAME metric=loss runs=3/3 vs_a=DIVERGE+\n"
+                "CONVERGE_RESULT=DIVERGE metric=loss at=300 direction=+ gap=+0.02 p=0.001 runs=3/3\n")
+c = json.load(open(os.path.join(art, "result.json"))) if last.startswith("KERNEL_FINISH=DONE card=OK") else {}
+if (c.get("root_cause") or {}).get("location", {}).get("kernel") != "hipblaslt solution 7777" \
+        or not any("2^31" in x for x in c["root_cause"]["conditions"]) \
+        or not c.get("convergence", {}).get("probe", "").startswith("OP_PROBE_RESULT=WRONG") \
+        or "tunableop:GemmTunableOp_BFloat16_TN=Gemm_Hipblaslt_6666" not in c["fix"]["changes"]:
+    fails.append("op case: %s %s" % (last, json.dumps(c.get("root_cause"))[:300]))
 
 for name, kw in (("probe CLEAN", dict(probe="MODULE_PROBE_RESULT=CLEAN modules=2\n")),
                  ("stock does not reproduce", dict(fx=fixjson(stock_bad=0))),

@@ -5,6 +5,7 @@
 #                                      the switch reaches the replay
 #   SWITCH_ENV=ND_DIFF_OPTIM=forloop -> FAIL switch_not_applicable (an optimizer switch, no optimizer in the replay)
 #   CONTEND=side-stream on the CPU  -> the replay says ERROR (no GPU load possible), never a solo CLEAN
+#   an op capsule (opcheck_mm_0.pt) -> repro-op-mm_0 with op_replay.py / nd_opcheck.py, CLEAN (a healthy CPU GEMM)
 #
 #   VENV=<a venv with torch> bash tests/converge/test_modcheck_package.sh       (login node; SKIP without torch)
 # Last line: MODCHECK_PACKAGE_TEST=PASS|FAIL|SKIP ...
@@ -65,6 +66,24 @@ case $l3 in
 esac
 grep -q -- '--contend \${CONTEND:-side-stream}' "$T/art/p3/run.sh" && echo "PASS  run.sh bakes --contend side-stream" ||
   { echo "FAIL  run.sh lacks --contend"; fails=$((fails + 1)); }
+# an op capsule (the op check's: one GEMM call outside every module) packages as repro-op-<op>_<i>, with its replay
+PYTHONPATH=$R/scripts/diff_tap "$PY" - "$T/art/opcheck_mm_0.pt" <<'PYEOF2'
+import sys, torch, nd_opcheck
+a, b = torch.randn(16, 8), torch.randn(32, 8).t()
+out = torch.empty(16, 32)
+rec = {"op": "aten.mm.out", "dtype": "torch.float32", "shapes": [[16, 8], [8, 32]], "rel": 0.5, "frac_off": 0.5}
+torch.save(nd_opcheck.capsule_record(torch, torch.ops.aten.mm.out, (a, b), {"out": out}, rec), sys.argv[1])
+PYEOF2
+(cd "$T" && env ND_REPO_HOST="$R" ND_ENV="$T/art/env.sh" ND_ART_HOST="$T/art" CAPSULE=opcheck_mm_0.pt ITERS=3 \
+   bash "$R/scripts/jobs/modcheck_package.sh") > "$T/p4.out" 2>&1
+l4=$(grep '^MODCHECK_PACKAGE_RESULT=' "$T/p4.out" | tail -1)
+case $l4 in   # a healthy CPU GEMM: the replay runs from the extracted package and judges it CLEAN
+  "MODCHECK_PACKAGE_RESULT=CLEAN "*"repro-op-mm_0.tar.gz")
+     [ -f "$T/art/repro-op-mm_0/scripts/op_replay.py" ] && [ -f "$T/art/repro-op-mm_0/scripts/nd_opcheck.py" ] &&
+       grep -q '^# Op reproducer' "$T/art/repro-op-mm_0/README.md" && echo "PASS  op capsule package: $l4" ||
+       { echo "FAIL  op capsule package: files / README"; fails=$((fails + 1)); } ;;
+  *) echo "FAIL  op capsule package: ${l4:-no line}"; tail -n 30 "$T/p4.out"; fails=$((fails + 1)) ;;
+esac
 [ "$fails" = 0 ] && rm -rf "$T" || echo "kept: $T"
 [ "$fails" = 0 ] && { echo "MODCHECK_PACKAGE_TEST=PASS"; exit 0; }
 echo "MODCHECK_PACKAGE_TEST=FAIL $fails"; exit 1

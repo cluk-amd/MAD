@@ -131,6 +131,8 @@ def main(argv=None):
     if not (wrong_mod or wrong_op):
         return refuse("the probe is not WRONG (%s; %s): no kernel computes wrong -- not the kernel lane" % (
             probe["result"] or "no probe.txt", probe["op_result"] or "no op check"))
+    # the probe's WRONG line: the module probe's, else the op check's (its module probe may be CLEAN)
+    probe_line = probe["result"] if wrong_mod else probe["op_result"]
     fx = load(a.fix)
     if not fx:
         return refuse("no fix job result %s (kernel_fix.sh writes fix.json)" % a.fix)
@@ -222,6 +224,11 @@ def main(argv=None):
         conds.append("concurrent GPU work beside the kernel (WRONG only contended: %s)" % ",".join(w.get("modes") or []))
     if "dynamic" in (w.get("gated") or ""):
         conds.append("the dynamic-shape compile the run uses (the static compile is CLEAN)")
+    op = (dp or {}).get("op") or {}
+    if wrong_op and op.get("near"):
+        # the op check's bound flag: the wrong region starts within a row past 2^k bytes of the output
+        conds.append("an output larger than %s bytes (the op check's wrong region starts at byte %s)" % (
+            op["near"], op.get("first_bad_bytes") or "?"))
     sw = next((s for s in (dp or {}).get("sweeps") or [] if s.get("result")), None)
     fam = re.search(r"\bfamilies=(\S+)", (sw or {}).get("result") or "")
     if fam:
@@ -259,7 +266,7 @@ def main(argv=None):
     L("end", "step8[G1]")
     L("start", "step9")
 
-    ev = [probe["result"] or probe["op_result"], res, arm[ship]] + [
+    ev = [probe_line, res, arm[ship]] + [
         "KERNEL_FIX cand=%s module=%s bad=%s/%s verdict=%s" % (r.get("cand"), r.get("module"), r.get("bad"), r.get("n"),
                                                                r.get("verdict")) for r in rows] + a.evidence
     rc = ["# Root cause", "", "**%s** -- %s" % (component, where), "", a.mechanism, "", "## Evidence", ""] + \
@@ -315,7 +322,7 @@ def main(argv=None):
     conv = dict(card.get("convergence") or {})
     conv.setdefault("wave", "DIVERGE")
     conv.setdefault("metric", m.group(1) if m else "loss")
-    conv["probe"] = probe["result"] or probe["op_result"]
+    conv["probe"] = probe_line
     card["convergence"] = conv
     b = card.setdefault("bug", {})
     b["verdict"], b["verdict_confirmed"] = "KERNEL_BUG", True
@@ -327,6 +334,10 @@ def main(argv=None):
         if not arch and os.path.isfile(f):
             arch = (json.load(open(f)).get("meta") or {}).get("arch")
     arch = arch or ((dp or {}).get("op") or {}).get("arch")
+    if wrong_op and not wrong_mod and op.get("op"):
+        # the op case: the op the check found wrong and its GEMM key (shapes, layout) -- the card's op / geometry
+        b["op"] = b.get("op") or op["op"]
+        b["geometry"] = b.get("geometry") or op.get("key") or op.get("shapes")
     b["kernel"] = {"library": component, "solution_index": km.group(1) if km else None,
                    "name": kern_name if km else kspell, "arch": arch, "injected": None}
     card["root_cause"] = {"status": "FOUND", "component": component, "mechanism": a.mechanism, "defence": a.defence,
