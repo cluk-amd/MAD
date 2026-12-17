@@ -26,6 +26,12 @@
 # REF), each flip_<s> against REF, from the tap's outputs.jsonl -- or from each run's log (CURVES=log; LOGRE = one
 # NAME=REGEX per line, groups (step, value); unset: the built-in torchtitan / Megatron / HF patterns). Last line
 #   CONVERGE_WAVE_RESULT=<DIVERGE|SAME|NOISE_TOO_HIGH|NONFINITE|NEED_SEEDS|NO_OVERLAP|NO_OUTPUTS> switch=<s|-> dir=<dir>
+#     [same_seed=A:<identical|differs@t>,REF:<..>]
+# Same-seed repeat (DETCHECK=1, the default with SEEDS): A and REF run seed 0 once more (`<arm>.d0`); two runs of
+# one seed are bit-identical in a deterministic configuration -- A's differing while REF's do not is
+# `CONVERGE_NONDETERMINISTIC`: a race / contention / atomics suspect (step2-converge.md). DETCHECK=0: off.
+# REF from another wave (REF_FROM=<that wave's dir>, an image reference): REF's runs are read from there -- a wave
+# in the good image with ARMS=REF REF_PLAIN=1 (it ends CONVERGE_WAVE_RESULT=RECORDED), then this one in A's image.
 #
 # Telemetry (TELEMETRY=<every N optimizer steps>, step2-converge.md *Locate*): every arm records per-tensor telemetry
 # (scripts/diff_tap/nd_train_tap.py); run it with ARMS='A A2 REF' and ONE seed (the same batches in every arm), a
@@ -114,6 +120,7 @@ if [ "${SEEDS:-0}" -ge 2 ] 2>/dev/null; then
   for l in "${ARMLINES[@]}"; do
     [ "${l%%|*}" = A2 ] && continue
     for i in $(seq 0 $((SEEDS - 1))); do seeded+=("${l%%|*}.s$i|${l#*|} ND_SEED=$i ND_SEED1=$((i + 1))"); done
+    case ${l%%|*} in A|REF) [ "${DETCHECK:-1}" = 1 ] && seeded+=("${l%%|*}.d0|${l#*|} ND_SEED=0 ND_SEED1=1") ;; esac
   done
   ARMLINES=("${seeded[@]}")
 fi
@@ -182,19 +189,27 @@ if [ -n "${MODULES:-}" ]; then
 fi
 
 if [ "${SEEDS:-0}" -ge 2 ] 2>/dev/null; then
-  runs() { # runs <arm>: its per-seed curve files, seed order
-    local i f; for i in $(seq 0 $((SEEDS - 1))); do
-      if [ "${CURVES:-tap}" = log ]; then f=$OUT/$1.s$i.log; else f=$OUT/$1.s$i/outputs.jsonl; fi
-      [ -s "$f" ] && printf '%s\n' "$f"
-    done
+  cf() { # cf <arm dir prefix> <run>: one run's curve file
+    if [ "${CURVES:-tap}" = log ]; then echo "$1/$2.log"; else echo "$1/$2/outputs.jsonl"; fi
+  }
+  runs() { # runs <arm>: its per-seed curve files, seed order (REF from REF_FROM when set)
+    local i f d=$OUT; [ "$1" = REF ] && [ -n "${REF_FROM:-}" ] && d=$REF_FROM
+    for i in $(seq 0 $((SEEDS - 1))); do f=$(cf "$d" "$1.s$i"); [ -s "$f" ] && printf '%s\n' "$f"; done
   }
   mapfile -t RA < <(runs A); mapfile -t RR < <(runs REF)
+  if [ "${#RA[@]}" -eq 0 ] && [ "${#RR[@]}" -gt 0 ] && [ -z "${REF_FROM:-}" ]; then
+    echo "CONVERGE_WAVE_RESULT=RECORDED arms=REF runs=${#RR[@]} dir=$OUT  (no A arm: run A's wave with REF_FROM=$OUT)"; exit 0
+  fi
   if [ "${#RA[@]}" -eq 0 ] || [ "${#RR[@]}" -eq 0 ]; then
     echo "CONVERGE_WAVE_RESULT=NO_OUTPUTS switch=- dir=$OUT  (A: ${#RA[@]} runs, REF: ${#RR[@]} with curves -- read"\
       "$OUT/A.s0.log; a trainer that never calls clip_grad_norm_ / a scalar backward: CURVES=log)"; exit 0
   fi
   args=(--a "${RA[@]}" --ref "${RR[@]}" --json "$OUT/curve.json")
   [ "${PAIRED:-0}" = 1 ] && args+=(--paired)
+  for x in A REF; do
+    d=$OUT; [ $x = REF ] && [ -n "${REF_FROM:-}" ] && d=$REF_FROM
+    [ -s "$(cf "$d" $x.s0)" ] && [ -s "$(cf "$d" $x.d0)" ] && args+=(--same-seed "$x=$(cf "$d" $x.s0),$(cf "$d" $x.d0)")
+  done
   while IFS= read -r r; do [ -n "$r" ] && args+=(--re "$r"); done <<< "${LOGRE:-}"
   for l in "${ARMLINES[@]}"; do
     a=${l%%|*}; a=${a%.s*}
@@ -205,7 +220,15 @@ if [ "${SEEDS:-0}" -ge 2 ] 2>/dev/null; then
   "$PY" "$ND_REPO_HOST/scripts/curve_compare.py" "${args[@]}" | tee "$OUT/curve.txt"
   v=$(sed -n 's/^CONVERGE_RESULT=\([A-Z_]*\).*/\1/p' "$OUT/curve.txt")
   sw=$(sed -n 's/^CONVERGE_SWITCH=\([^ ]*\).*/\1/p' "$OUT/curve.txt")
-  echo "CONVERGE_WAVE_RESULT=${v:-ERROR} switch=${sw:--} dir=$OUT"
+  ssa=$(sed -n 's/^CONVERGE_SAME_SEED arm=A \([a-z_]*\)\( step=\([0-9]*\)\)\{0,1\}.*/\1@\3/p' "$OUT/curve.txt")
+  ssr=$(sed -n 's/^CONVERGE_SAME_SEED arm=REF \([a-z_]*\)\( step=\([0-9]*\)\)\{0,1\}.*/\1@\3/p' "$OUT/curve.txt")
+  ss=""; [ -n "$ssa$ssr" ] && ss=" same_seed=A:${ssa%@},REF:${ssr%@}"
+  case "$ssa|$ssr" in differs*"|identical"*)
+    echo "CONVERGE_NONDETERMINISTIC A's two seed-0 runs differ from step ${ssa#*@}, REF's are bit-identical: A's"\
+      "configuration computes differently run to run -- a race, contention, atomics (step2-converge.md: Locate with"\
+      "A A2 REF, then step4-lockstep.md's contended replay)" ;;
+  esac
+  echo "CONVERGE_WAVE_RESULT=${v:-ERROR} switch=${sw:--} dir=$OUT$ss"
   exit 0
 fi
 

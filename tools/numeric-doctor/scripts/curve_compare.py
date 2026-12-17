@@ -375,6 +375,21 @@ def _rel(v, k):
     return math.expm1(v[k]) if v.get("log_scale") else v[k]
 
 
+def same_seed(f1, f2, res=None):
+    """Two runs of one arm with the same seed: (first step whose loss -- else the first metric -- differs, its rel) or
+    None when every common step is bit-identical. A deterministic run repeats itself exactly; one that does not has
+    nondeterminism (atomics, a race, contention): together with a REF that repeats exactly, the gap's suspect."""
+    a, b = load_run(f1, res), load_run(f2, res)
+    ms = [m for m in ("loss",) if m in a and m in b] or sorted(set(a) & set(b))
+    if not ms:
+        return "none", None
+    m = ms[0]
+    for t in sorted(set(a[m]) & set(b[m])):
+        if a[m][t] != b[m][t]:
+            return t, abs(a[m][t] - b[m][t]) / max(abs(b[m][t]), 1e-30)
+    return None, None
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--a", nargs="+", required=True, help="the user's configuration: one file per run (seed)")
@@ -389,6 +404,8 @@ def main(argv=None):
     p.add_argument("--persist", type=int, default=PERSIST)
     p.add_argument("--min-effect", type=float, help="smallest gap that matters (log space for positive metrics)")
     p.add_argument("--json", help="write the full result (per-window rows) here")
+    p.add_argument("--same-seed", action="append", default=[], metavar="NAME=F1,F2",
+                   help="two runs of one arm with the same seed: are they bit-identical?")
     args = p.parse_args(argv)
     res_pats = None
     if args.re:
@@ -397,6 +414,12 @@ def main(argv=None):
             n, _, rx = s.partition("=")
             res_pats.append((n, rx))
 
+    for x in args.same_seed:
+        name, _, fs = x.partition("=")
+        f1, _, f2 = fs.partition(",")
+        t, r = same_seed(f1, f2, res_pats)
+        print("CONVERGE_SAME_SEED arm=%s %s" % (name, "identical" if t is None else "no_curve" if t == "none"
+                                                 else "differs step=%d rel=%.3g" % (t, r)))
     per = compare_arms(args.a, args.ref, args, res_pats)
     for m, v in sorted(per.items()):
         print("ND_CURVE verdict=%s %s" % (v["verdict"], fmt(v)))

@@ -27,7 +27,7 @@ options (a `--use-*` / `--no-*` flag of the trainer), which no environment switc
 
 **The training switches** are extras, never in the default arms -- each is inert where the run does not use its
 component and would cost k runs for nothing. Add them by what the run uses (the `run_diff.py` manifest, the
-script): `EXTRA=train` is all of them, or name them -- `optimizer` (fused / foreach -> for-loop: any training
+script): `EXTRA=train` is all of them but `fp32` (add it by name: `EXTRA=train,fp32`), or name them -- `optimizer` (fused / foreach -> for-loop: any training
 run), `deterministic`, `te_fp8` / `te_triton` (TransformerEngine installed and used: fp8 / MX recipes, ROCm's
 Triton cast-transpose), `fa_bwd_asm` (Dao flash-attention's CK backend), `nccl_proto` (world size > 1), and
 `fp32` (autocast off: a precision question; weights stored in bf16 stay bf16). **A low-precision recipe
@@ -41,12 +41,30 @@ the arm's environment, so every arm would run the user's value; the wave refuses
 (`DIFF_WAVE_RESULT=CMD_PINS_SWITCH <VAR>`): put it in the profile (`nd profile ... EXTRA_ENV="VAR=value"`), as
 the run script's `-e VAR=value` is unwrapped (`step1-ask.md`).
 
-`image:` -- REF runs in the good image: a second wave with `ND_ENV=<good
-env.sh> ARMS=A` and the two waves' runs compared by hand:
+`image:` -- REF runs in the good image, in a wave of its own, and A's wave reads it:
 
 ```bash
-python3 scripts/curve_compare.py --a <dir bad>/A.s*/outputs.jsonl --ref <dir good>/A.s*/outputs.jsonl --json ...
+CMD=... SEEDS=3 ARMS=REF REF_PLAIN=1 ND_ENV=<good env.sh> nd submit ... -- diff_wave.sh
+#   CONVERGE_WAVE_RESULT=RECORDED arms=REF runs=3 dir=<good dir>
+CMD=... SEEDS=3 ARMS='A <flips>' REF_FROM=<good dir> ND_ENV=<ENV> nd submit ... -- diff_wave.sh
 ```
+
+**The same-seed repeat** (on by default, `DETCHECK=0` turns it off): A and REF run seed 0 a second time
+(`<arm>.d0`, two runs). A deterministic configuration repeats itself bit for bit; the result line ends
+`same_seed=A:<identical|differs@t>,REF:<..>`. **`A:differs`, `REF:identical`** (also printed as
+`CONVERGE_NONDETERMINISTIC`): A's configuration computes differently run to run where REF's does not -- a race,
+a contention-dependent kernel, uninitialised memory, atomics A uses and REF does not. That is the strongest clue a
+gap can give: the fault is random, so (a) read the seeds verdict unpaired, with 5 seeds if it is `NOISE_TOO_HIGH`;
+(b) a switch the wave names may only move the race (a slower path, fp32 changing the kernels), not name it -- treat
+it as a workaround, not a cause; (c) *Locate* with `ARMS='A A2 REF'` and look for `INTERMITTENT`; (d) lockstep's
+module check and the contended replay (`step4-lockstep.md`). Both arms differing: nondeterminism is not what tells
+them apart (ordinary atomics) -- go on as usual.
+
+**REF is not always the safer side.** The catalogue's REF turns every switch to its conservative side, which is
+not always the more accurate one: rocBLAS's bf16 GEMM with a very long K (~1M) can be ~20x further from float64
+than hipBLASLt's (2026-12-16: REF and `flip_blas` converged *worse* than the user's good run). A `DIVERGE` with `direction=-`
+(A lower than REF), or a REF worse than the user's own good run: REF is the odd one -- name the reference with
+`<REFERENCE>` (`config:` / `image:`, `REF_PLAIN=1`), not the catalogue.
 
 **Curves.** By default the tap's `outputs.jsonl` (the loss of every scalar `backward()`, the grad norm of
 `clip_grad_norm_`). A trainer that computes them elsewhere (Megatron, a custom clip, a loss averaged over
@@ -54,7 +72,9 @@ micro-batches): `CURVES=log` reads each run's log with the built-in patterns or 
 groups (step, value)) -- an eval metric the trainer logs is one more `LOGRE` line. **`PAIRED=1`** for a short
 horizon or a very noisy loss (a loss that moves by more than ~10% from batch to batch: 2026-12-16, 3 unpaired seeds
 `NOISE_TOO_HIGH`, the same seeds paired `DIVERGE` at p < 0.001) (seed i of A and of REF see the same batches; with 3 pairs the test has 2 degrees of
-freedom and loses to the default when the runs drift apart -- `curve_compare.py`). Ledger the result line and
+freedom and loses to the default when the runs drift apart -- `curve_compare.py`). Not when the fault is random (`same_seed=A:differs`): A's runs then vary by more than
+the batches, and pairing throws the pairs' spread at the test (2026-12-16: paired 3 seeds `NOISE_TOO_HIGH`,
+unpaired 5 `DIVERGE`). Ledger the result line and
 `curve.txt`'s `CONVERGE_ARM` lines.
 
 ## Read the verdict
@@ -100,6 +120,7 @@ layers and its own earlier steps (the rules: its docstring).
 | `FIRST ... phase=fwd kind=act top=<module>` | that module's output differs with the same weights: a forward kernel | `step4-lockstep.md` with `MODCHECK` on that module |
 | `FIRST ... phase=optim kind=param` | same gradients, different update: the optimizer (fused vs for-loop, eps, a master-weight cast) -- `grad_ratio=` on the line and phase `bwd` instead: the gradients were already off, under their floor, and Adam scaled the error up | the `optimizer` arm, then *Into the ladder* |
 | `GLOBAL step=<t> phase=<p> kind=<k>` | every tensor of that kind moves at once: a global setting (precision, a library everywhere, the optimizer on all parameters) | the switch the seeds wave named is the answer; report it |
+| `INTERMITTENT run=<A\|A2> step=<t> phase=<p> kind=<k> tensor=<n> rel=<..> agree=<..> x<j> spikes=<n>` | ONE of A's two runs jumps away from both others at step t while those two still agree (x`<j>` their agreement): a fault that fires in some runs and steps -- a race, a contention-dependent kernel. `TELEMETRY_SPIKE` lines list each. The run is off everywhere afterwards (its weights moved); the first tensor and phase are what counts | lockstep with `MODCHECK` on the module owning `<n>` (a weight's gradient: that module; `phase=fwd`: the module itself), and the contended replay (`step4-lockstep.md`). 2026-12-17: a fault that fired in one run of three, `x182` at step 2, where the rules below said `NONE_ABOVE` |
 | `NONE_ABOVE` | no tensor leaves the noise within the horizon | the fault needs state (fp8 amax history, optimizer moments): a longer horizon, or `TELEMETRY=<N>` with a later start; or it is in data / config, not a kernel |
 
 **Several ranks** (`GPUS_PER_RUN=8`, `CMD` = the `torchrun` line): every rank records; the comparison runs rank by

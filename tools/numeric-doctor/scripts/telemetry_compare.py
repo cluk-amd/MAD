@@ -39,6 +39,12 @@ median of its earlier events (>= 3), so a tensor that is noisy by nature does no
   TELEMETRY_HPARAM step=<t> g<i>.<key>:A=..,REF=..   the optimizer's hyperparameters (lr after the scheduler, betas,
       eps, weight decay) differ between the arms from step t: a schedule or a config (implementation flags --
       foreach, fused -- are not compared)
+  TELEMETRY_RESULT=INTERMITTENT run=<A|A2> step=<t> phase=<p> kind=<k> tensor=<name> rel=<..> agree=<..> x<jump>
+      spikes=<n>: ONE of the two A runs jumps away from both others at a step while those two still agree -- a fault
+      that fires in some runs and steps, not in all: a race, uninitialised memory, a contention-dependent kernel.
+      The FIRST / CLASS rules need both A runs off REF alike and never see it; this one is judged first. The odd
+      run is off everywhere after its jump (its weights moved), so only a jump from agreement counts
+      (`step4-lockstep.md`, the contention path)
   TELEMETRY_RESULT=NONE_ABOVE events=<n>     no tensor leaves the noise: the bug is below the floors, or later
   TELEMETRY_RESULT=NO_OVERLAP               the runs share no logged event
 
@@ -68,6 +74,11 @@ LOCKSTEP_FLOOR = {"act": 0.03, "grad": 0.2, "param": 1.5e-4}
 # steadier than one tensor, so the per-tensor p99 above hid a planted fault (median 1.1e-3 at step 40)
 GLOBAL_FLOOR = {"act": 0.035, "grad": 0.23, "param": 5.7e-4}
 LOCKSTEP_GLOBAL_FLOOR = {"act": 0.013, "grad": 0.075, "param": 4e-5}
+# a one-run spike (INTERMITTENT): the odd run >= JUMP x the agreeing pair's rel, and at least SPIKE_MIN (2026-12-17,
+# a fault firing in one run: a weight gradient 0.833 off vs A / REF agreeing at 0.0046 -- x183; A and A2 bit-identical
+# before; a deterministic run's A vs A2 is 0, a nondeterministic one's moves all three pairs alike)
+JUMP = 20.0
+SPIKE_MIN = {"act": 0.02, "grad": 0.05, "param": 1e-3}
 IMPL_KEYS = ("foreach", "fused", "capturable", "differentiable")
 # REF = A with other script arguments, the same kernels (REF_PLAIN=1): two correct runs then differ only by the
 # run-to-run noise, which A vs A2 measures (X x it); these floors only keep exact-zero noise from flagging rounding
@@ -336,6 +347,26 @@ def compare(a, a2, r, floor=None, x=X, m=M, pm=P, persist=PERSIST, h=H, gfloor=N
     return {"result": "NONE_ABOVE" if rows else "NO_OVERLAP", "events": len(rows)}
 
 
+def intermittent(a, a2, r, jump=JUMP, smin=None):
+    """One-run spikes: at an event, A (or A2) is far from both other runs while those two agree. A run's weights
+    stay off after its first spike, so a spike counts once per step, and only when that run had no odd tensor at the
+    step before (free-running: the first; lockstep, reloaded every step: each hit). REF odd is the ordinary
+    difference between the configurations, not a spike. Returns [(event, run, name, rel, agree)] in step order."""
+    smin = dict(SPIKE_MIN, **(smin or {}))
+    odd = {}                                    # (run, step) -> the first odd (event, name, rel, agree)
+    for e in events(a, a2, r):
+        for n in sorted(set(a[e]) & set(a2[e]) & set(r[e])):
+            aa, ar, a2r = rel(a[e][n], a2[e][n]), rel(a[e][n], r[e][n]), rel(a2[e][n], r[e][n])
+            if None in (aa, ar, a2r):
+                continue
+            for run, v, agree in (("A", min(aa, ar), a2r), ("A2", min(aa, a2r), ar)):
+                if v > max(smin.get(e[1], 0.0), jump * agree) and (run, e[0]) not in odd:
+                    odd[(run, e[0])] = (e, n, v, agree)
+    spikes = [(odd[k][0], k[0], odd[k][1], odd[k][2], odd[k][3]) for k in sorted(odd, key=lambda k: (k[1], k[0]))
+              if (k[0], k[1] - 1) not in odd]
+    return spikes
+
+
 def _phase_fix(res, rows, e, names):
     """Adam normalises the gradient: a backward error under the grad floor can still move the weights past
     theirs. A weight first: the same tensors' gradients at this step, against all gradients -- elevated -> bwd."""
@@ -415,7 +446,16 @@ def main(argv=None):
         fl, gfl = dict(SAME_KERNEL_FLOOR), dict(SAME_KERNEL_FLOOR)
     fl.update({k: float(v) for k, _, v in (s.partition("=") for s in args.floor)})
     res = compare(a, a2, r, fl, args.x, args.m, args.p, args.persist, gfloor=gfl)
-    if res["result"] == "FIRST":
+    spikes = intermittent(a, a2, r) if a2 is not None else []
+    for (t, k), run, n, v, ag in spikes[:args.top]:
+        print("TELEMETRY_SPIKE run=%s step=%d phase=%s kind=%s tensor=%s rel=%.3g agree=%.3g" % (run, t, PHASE[k], k, n, v, ag))
+    if spikes and (res["result"] in ("NONE_ABOVE", "NO_OVERLAP") or spikes[0][0][0] <= res.get("step", 1 << 30)):
+        (t, k), run, n, v, ag = spikes[0]
+        res = {"result": "INTERMITTENT", "run": run, "step": t, "kind": k, "phase": PHASE[k], "tensor": n, "rel": v,
+               "agree": ag, "spikes": len(spikes), "masked": res}
+        line = "INTERMITTENT run=%s step=%d phase=%s kind=%s tensor=%s rel=%.3g agree=%.3g x%.0f spikes=%d" % (
+            run, t, PHASE[k], k, n, v, ag, v / max(ag, 1e-30), len(spikes))
+    elif res["result"] == "FIRST":
         top = sorted(res["flagged"].items(), key=lambda kv: -kv[1][0])
         for n, (sc, v, thr) in top[:args.top]:
             print("TELEMETRY_TOP name=%s score=%.3g rel=%.3g threshold=%.3g" % (n, sc, v, thr))

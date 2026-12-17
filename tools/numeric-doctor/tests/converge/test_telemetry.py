@@ -126,8 +126,12 @@ line, _ = result("--a", run("kA", 1, fluke), "--a2", run("kA2", 2, fluke), "--re
 check("a single-event outlier does not persist -> NONE_ABOVE", field(line, "TELEMETRY_RESULT") == "NONE_ABOVE", line)
 
 line, _ = result("--a", run("nA", 1, bwd), "--a2", run("nA2", 2, lambda t, k, n: 0.0), "--ref", run("nR", 3))
-check("A alone differs (A2 sides with REF) -> not REF's odd one: NONE_ABOVE",
-      field(line, "TELEMETRY_RESULT") == "NONE_ABOVE", line)
+check("A alone differs (A2 sides with REF) -> a one-run spike: INTERMITTENT run=A, not FIRST",
+      line.startswith("TELEMETRY_RESULT=INTERMITTENT run=A step=0"), line)
+
+# both A runs off alike (a deterministic fault) is never a spike: FIRST, as before
+line, _ = result("--a", run("dA", 1, bwd), "--a2", run("dA2", 1, bwd), "--ref", run("dR", 3))
+check("A and A2 off alike -> no INTERMITTENT", "INTERMITTENT" not in line, line)
 
 line, _ = result("--a", run("xA", 1, bwd), "--ref", run("xR", 3))
 check("no A2: the floors and the median decide -> still FIRST bwd 10,12",

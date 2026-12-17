@@ -51,8 +51,15 @@ nd wait lockstep --max 240     # TELEMETRY_RESULT=..., MODCHECK_RESULT=... befor
 | `MODCHECK_RESULT` | meaning | next |
 |---|---|---|
 | `WRONG module=<m> result=<r> rel=<e> ratio=<x> consistency=<c>` | from the same state, A's `<r>` (out, grad_in0 = the gradient it passes down, grad.weight / grad.bias) is `<x>` times further from float64 than REF's. `consistency` ~1: the error repeats every step (a kernel wrong the same way -- the stuff of a slow convergence gap); ~0: noisier, not biased | the reproducer, below; then step 6 |
+| `WRONG module=<m> result=<r> step=<t> rel=<e> x<s> intermittent=<k>/<n>` | no result is off on its median, but at `<k>` of the window's `<n>` steps this one is `<s>` x its own median (`MODCHECK_SPIKE` lines): one call wrong, the others right -- a race or a contention-dependent kernel (clean modules stay within 1.2x of their median). The capsule of that call reproduces it only under contention | the reproducer with contention (below); a window of 10+ steps (`LOCKSTEP_STEPS`) gives a rare fault a chance to fire |
 | `CLEAN results=<n>` | the checked modules (and, with `OPTCHECK=1`, the optimizer) compute alike in A and REF | not a kernel in what was checked: `step7-case-convergence.md` routes it (a formula, a schedule / config -- `TELEMETRY_HPARAM` --, the loop, the data) |
 | `NO_OVERLAP` | the arms checked different modules | the same `MODCHECK` on every arm (diff_wave does it) |
+
+`MODCHECK_NOTE ref_precision=higher`: REF runs in a higher precision than A (the `fp32` switch as REF): its float64
+distance is no yardstick for A's bf16, so A's results are judged against their own median instead -- a module
+wrong on every call still stands out from the others, a rare one by its spike. Better: keep REF in A's dtype for
+lockstep (`REF_PLAIN=1`, or the catalogue without `fp32`) -- the seeds wave needs the precision switch, lockstep
+does not.
 
 **TransformerEngine modules** refuse float64: they are recomputed in float32 (`ref` on each record), with TE's
 fp8 / fp4 recipe of the call recorded for the replay. **In fp8 / fp4 the ratio is the evidence, not the

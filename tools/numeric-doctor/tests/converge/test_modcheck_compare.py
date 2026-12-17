@@ -60,5 +60,18 @@ check("10x but under the floor (fp32 rounding) -> CLEAN", line.startswith("MODCH
 line = last("--a", write("other", {("x", "out"): [1.0]}, {}), "--ref", ref)
 check("different modules -> NO_OVERLAP", line == "MODCHECK_RESULT=NO_OVERLAP", line)
 
+# one call off in a 10-step window (a race): the median hides it, the spike rule does not
+W = {(M, "out"): [2e-3] * 10, (M, "grad.weight"): [2e-3] * 4 + [8e-3] + [2e-3] * 5, (M, "grad_in0"): [2e-3] * 10}
+line = last("--a", write("raceA", W, {}), "--ref", write("raceR", {k: [2e-3] * 10 for k in W}, {}))
+check("one step of ten 4x its median -> WRONG intermittent=1/10",
+      line.startswith("MODCHECK_RESULT=WRONG module=%s result=grad.weight step=" % M) and "intermittent=1/10" in line, line)
+line = last("--a", write("nrA", {k: [2e-3, 2.2e-3, 1.9e-3, 2.1e-3] for k in W}, {}), "--ref", write("nrR", {k: [2e-3] * 4 for k in W}, {}))
+check("clean spread (<= 1.2x) -> CLEAN", line.startswith("MODCHECK_RESULT=CLEAN"), line)
+# REF in fp32 (1e-7) and A in bf16 (2e-3): not every module WRONG
+line = last("--a", write("bfA", {k: [2e-3] * 10 for k in W}, {}), "--ref", write("fpR", {k: [1.3e-7] * 10 for k in W}, {}))
+check("fp32 REF, bf16 A, no spike -> CLEAN (precision note)", line.startswith("MODCHECK_RESULT=CLEAN"), line)
+line = last("--a", write("bfB", W, {}), "--ref", write("fpS", {k: [1.3e-7] * 10 for k in W}, {}))
+check("fp32 REF, bf16 A with one spike -> WRONG intermittent", "intermittent=1/10" in line, line)
+
 print("MODCHECK_UNIT=%s %d %d" % ("FAIL" if FAILS else "PASS", N[0], len(FAILS)))
 sys.exit(1 if FAILS else 0)
