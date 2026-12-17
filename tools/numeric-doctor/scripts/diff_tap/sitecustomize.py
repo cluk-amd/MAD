@@ -547,7 +547,7 @@ def _patch_hf(mod):
 # ---- the curve tap's deferred scalars ------------------------------------------------------------------------
 # A host read of the loss (.item()) before every backward is a device sync per step: it serialises the step with
 # every other stream -- a data loader rendering batches on its own stream -- and hid a race that fires only while
-# the two overlap (2026-12-16, a Stream-K GEMM beside the loader: the tapped run converged like the good image).
+# the two overlap (2026-12-16, a kernel beside a data loader: the tapped run converged like the good one).
 # The step tap keeps each scalar on its device (a detached 0-dim tensor; no kernel unless it is not fp32 or a
 # view of something larger) and reads them all at once every ND_DIFF_FLUSH steps (default 100; 1 in check mode,
 # ND_DIFF_REF, which judges each record as it comes), after ND_DIFF_FLUSH_SEC seconds (60), and at exit -- one

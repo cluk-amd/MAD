@@ -12,8 +12,8 @@ autocast, backward with that gradient -- `--iters` times on the device and judge
 grad_in<i>, grad.<param>) against the float64 ones: an intermittent fault (a race that fires in 1 call of 8) is
 one bad iteration, which a median over iterations hides.
 
-CONTENTION (--contend): a fault that needs other GPU work beside it (a Stream-K GEMM racing a kernel on another
-stream: 2026-12-16, 0/100 alone, 13/100 beside the training script's own loader thread) never shows in a solo
+CONTENTION (--contend): a fault that needs other GPU work beside it (a kernel racing work on another
+stream: 2026-12-16, 0/100 alone, 13/100 beside a data loader's stream) never shows in a solo
 replay however many iterations run. side-stream: a thread of this process loops a memory-bound elementwise load
 (64M floats, mul/exp/log -- the shape of a data loader rendering batches on its own CUDA stream) on its own
 stream for the whole replay; process: a second process on the same device loops the same load (a co-tenant job;

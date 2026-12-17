@@ -34,7 +34,7 @@ LG() { [ -f "$LEDGER" ] && python3 "$(nd_tool ledger.py)" "$LEDGER" "$@" >/dev/n
 STEP=${STEP:-step6[G1]}
 CONTEND=${CONTEND:-none}
 case $CONTEND in none|side-stream|process) ;; *) nd_die "CONTEND=$CONTEND: none, side-stream or process" ;; esac
-# a race hits 5-13% of contended replays (2026-12-17, the W4 encoder): 200 iterations miss it with p < 1e-4
+# a race hit 5-13% of contended replays (2026-12-17): 200 iterations miss it with p < 1e-4
 if [ "$CONTEND" = none ]; then ITERS=${ITERS:-10}; else ITERS=${ITERS:-200}; fi
 case $CONTEND in
   side-stream) cdesc="a thread of the replay loops an elementwise kernel on its own stream, as a data loader does" ;;
