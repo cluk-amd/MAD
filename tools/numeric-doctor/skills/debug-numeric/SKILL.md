@@ -139,6 +139,9 @@ python3 "$R/scripts/framework_check.py" <RUN_SCRIPT>  # PyTorch gate: only if <R
 ```
 
 In the same turn, read `<SKILL_DIR>/reference/step1-ask.md` whole in one `cat` (rule 9); env.md gets its own call, in step 1.
+**A convergence gap** (no NaN or spike; the run converges worse than a reference) on one node: `cat`
+`reference/converge-quick.md` instead -- it replaces step1-ask.md, env.md, step1-priors.md and step1-converge.md
+for that case, and says when to read them after all.
 
 `REPO_ROOT` is the first match, verbatim. **`NONE` or a `MISSING` line: stop and ask**
 -- never guess. `NONE` usually means this skill was installed on its own (the tools are
