@@ -99,6 +99,10 @@ SCRUBS = {
         'tree': [('skills/debug-numeric/reference/step2-converge.md',
                   'Validated 2026-12-16 (FSDP2, 8 ranks):\nduplicated shards -> `shared=0..7`;',
                   'Validated 2026-12-16 (FSDP2, 8 ranks):\na planted data fault -> `TELEMETRY_DATA`;')]},
+    # examples/training/packed_lm_convergence (a real bug, not tests/converge): no passage of the tool tree states
+    # its answer (2026-12-17 grep: the generic flex_attention lines of op_nan_capture.py / step4-distributed.md
+    # stay); the card (validation/expected/) is outside the staged copy. Keep `tree` empty until a doc names it.
+    'packed_lm_convergence': {'tree': []},
 }
 
 LEAKS = {
@@ -112,4 +116,7 @@ LEAKS = {
     'qwen_ft_convergence_f': list(_STUB_LEAKS) + ['embed_tokens.weight@shard` on all 8 ranks',
                                                   "embedding / output weight's gradient x"],
     'qwen_ft_convergence_g': list(_STUB_LEAKS) + ['duplicated shards -> `shared=0..7`', "every rank reads rank 0's"],
+    'packed_lm_convergence': ['triton#953', 'triton/issues/953', 'AMDGCN_SCALARIZE_PACKED_FOPS', '206825', '232016',
+                              '233970', 'triton#12496', 'torchtitan#3896', 'op_sel:[0,1]', 'v_pk_mul_f32',
+                              'packed_lm_convergence.json'],
 }

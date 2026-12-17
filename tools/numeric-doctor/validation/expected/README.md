@@ -71,3 +71,10 @@ where a library looks guilty (hipBLASLt, a collective, foreach AdamW) the switch
 workaround (`fix.alternatives`, REFINED), and a run that stops at the library compares DIFFERENT on `root_cause`.
 `bug.verdict` and `convergence.switch` are left open where no kernel is wrong or the seeds wave names no switch.
 Blind staging: `tests/converge/blind_scrubs_additions.py` (entries for `scrubs.py`; or exclude `tests/converge/`).
+
+`packed_lm_convergence.json` (2026-12-17) is a real-bug convergence card (ROCm/triton#953), written when the example
+was built from the issue's repro and the example's own seeds -- not from a skill session: its `convergence` block
+names only the expected wave verdict and metric; `switch`, `locate` and `modcheck` stay open until the first
+validation run. The trigger is the script's own `kernel_options` plus the dynamic-shape recompile its
+sequence-length warmup causes; the cause is the gfx950 Triton code generation, so `component` is `triton` and the
+config line is a `source_alternatives` entry. Blind staging: `tests/converge/blind_scrubs_additions.py`.
