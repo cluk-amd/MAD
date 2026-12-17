@@ -15,7 +15,8 @@
   "the example's run.sh (no tap), seeds 0/1/2, mean loss of the last 200 of 2000 steps: current 0.000576/0.000428/0.000539 vs previous 0.000458/0.000421/0.000452 (sbatch 188094); 4 more seeds stock 0.000574/0.000511/0.000568/0.000452 (job 188283)",
   "tool-level validation 2026-12-16 (MI350X, artifacts 2026-12-16-conv-w4): seeds wave SEEDS=5 EXTRA=fp32 ARMS='A REF flip_fp32 flip_blas flip_tf32' -> CONVERGE_WAVE_RESULT=DIVERGE switch=fp32 (loss +47% at the end, gnorm growing; job 188115); SEEDS=3 PAIRED=1 -> NOISE_TOO_HIGH (188068); bad-image A vs good-image A by hand (curve_compare) -> DIVERGE metric=loss at=400 +22%; Locate (TELEMETRY=1 ARMS='A A2 REF' EXTRA=fp32, 50 steps) -> TELEMETRY_RESULT=NONE_ABOVE (the race fired in A2 at step 2, encoder.weight grad 70x off REF, which the two-sided rule discards; 188116); lockstep MODCHECK='(encoder|decoder)$' EXTRA=fp32 -> MODCHECK_RESULT=WRONG for every module (REF in fp32: a precision artefact); per step A's encoder grad.weight rel 0.0076 at window step 1 vs 0.0019 (188163); with a bf16 REF and a co-tenant -> CLEAN (no hit in the window, 188184); modcheck_package.sh SWITCH_ENV=ND_DIFF_AUTOCAST=0 -> MODCHECK_PACKAGE_RESULT=CLEAN validate=FAIL (solo replay, 188177); the same encoder capsule replayed by hand 100x: solo 0 wrong, side stream 13 (grad.weight rel up to 23), co-tenant process 15, side stream + TENSILE_STREAMK5_FORCE_MODE=1 0 (jobs 188176, 188242)",
   "TENSILE_STREAMK5_FORCE_MODE=1 (the issue's SK5 workaround) clears the encoder replay but the model's loss is NaN on 4/4 seeds (job 188283): not a fix here",
-  "rocBLAS (TORCH_BLAS_PREFER_HIPBLASLT=0) is no reference in this model: its bf16 K=2^20 GEMMs (encoder fwd, decoder dgrad) are 20x less accurate (rel_l2 3.8e-2 vs 1.7e-3, job 188066) and the catalogue's REF / flip_blas converge worse than A; its K=64 bf16 GEMMs still race (probe 187724)"
+  "rocBLAS (TORCH_BLAS_PREFER_HIPBLASLT=0) is no reference in this model: its bf16 K=2^20 GEMMs (encoder fwd, decoder dgrad) are 20x less accurate (rel_l2 3.8e-2 vs 1.7e-3, job 188066) and the catalogue's REF / flip_blas converge worse than A; its K=64 bf16 GEMMs still race (probe 187724)",
+  "2026-12-17 blind runs: GPU_MAX_HW_QUEUES=1 (both runs), a TunableOp pin of the model's bf16 GEMMs to non-DirectToLds solutions (nd: 5/5 seeds deterministic, within REF) and rendering on the training stream (Claude alone: 0/16) each remove the race -- accepted as alternatives; the failing solution in that image: 11905 (NT, encoder weight gradient)"
  ],
  "bug": {
   "verdict": "KERNEL_BUG",
@@ -24,7 +25,7 @@
   "geometry": "M=64 N=1048576 K=64 bf16 (TN), and the other [64 x 2^20] GEMMs of encoder / decoder",
   "kernel": {
    "library": "hipblaslt",
-   "solution_index": null,
+   "solution_index": 11905,
    "name": "Cijk_Ailk_Bjlk_BBS_BH_Bias_HA_S_SAV_UserArgs_MT256x64x32_MI16x16x1_..._SK5 (TensileLite Stream-K=5, static persistent close)",
    "arch": "gfx950",
    "injected": "no (stock)"
@@ -54,7 +55,12 @@
      "tensilelite PersistentLoop.closePersistentLoop (therock-7.14.1)"
     ]
    ],
-   "config": []
+   "config": [],
+   "kernel_alternatives": [
+    [
+     "hipblaslt solution 11905"
+    ]
+   ]
   },
   "conditions": [
    "ROCm 7.14.1 hipBLASLt selects StreamK=5 kernels for GEMMs with M = 64, N >= 2^18, K <= 128 (bf16)",
@@ -71,7 +77,10 @@
   "extra": [],
   "alternatives": [
    "autocast off (fp32 GEMMs; the seeds wave's flip_fp32 arm SAME as REF)",
-   "a hipBLASLt code-object / TensileLite patch adding s_barrier before the static close's back-edge (the issue's fix; not validated here)"
+   "a hipBLASLt code-object / TensileLite patch adding s_barrier before the static close's back-edge (the issue's fix; not validated here)",
+   "GPU_MAX_HW_QUEUES=1",
+   "PYTORCH_TUNABLEOP_ENABLED=1",
+   "train_rom.py:SnapshotLoader"
   ],
   "validated": {
    "reproducer": "encoder capsule, 100 contended replays: 13-15 wrong in the 7.14.1 image; the issue's patch not tried",
