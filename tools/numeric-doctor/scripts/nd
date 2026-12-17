@@ -49,6 +49,26 @@
 #             a name is looked up in $ND_PROFILE_DIR (default ~/.config/numeric-doctor/profiles),
 #             then in scripts/env/profiles;
 #             use it as ND_ENV for every later command of the investigation
+#   nd session start [--images <env.sh> ...] [--time H:MM:SS (3:00:00)] [--name NAME (session)] [--wait SEC (240)]
+#             a WARM SESSION: one exclusive node held for the investigation by a bounded job (jobs/session.sh) that
+#             first makes every profile's image usable there (ND_ENV's, plus each --images env.sh: A's and REF's).
+#             Prints ND_SESSION=<sched>:<id> NODE=<host> IMAGES=ready (not ready within --wait: SESSION_STARTING,
+#             exit 3).  A live session of that name is reused.  It ends at --time (auto-stop) or with nd session stop.
+#   nd session status [NAME] [--wait SEC]   ND_SESSION=.. STATE= NODE= IMAGES=pulling|ready|failed GPUS= LEFT= BUSY= STEPS=
+#   nd session stop   [NAME]                end it: its nd x containers removed, the node freed
+#   nd session kill   <label|all> [NAME]    cancel running nd x commands (STEPS= in status) whose caller is gone
+#   nd x [--gpus 0|0,1|all] [--env K=V]... [--env-file <env.sh>] [--name N] [--timeout SEC] [--session NAME] -- '<cmd>'
+#             run one command on the session's node, in --env-file's profile and image (default ND_ENV's), as
+#             `nd run` runs it (mounts, env, $ND_REPO / $ND_ART) -- a job step, no queue, no image pull: ~1 s
+#             overhead.  Output streams and goes to <ART>/jobs/x_<N>_<time>.log; last line
+#             ND_X rc=<rc> gpus= secs= log=<file>; exit code = the command's (--timeout: 124).
+#   nd x --fan [--gpus-per K (1)] [--env K=V]... [--timeout SEC] [--name N] [--env-file A] '<cmd>' ... [--env-file B] '<cmd>' ...
+#   nd x --fan-file <file> [...]   (one command per line; a line `--env-file <path>` switches the profile)
+#             each command on its own K GPUs of the session node at once; more commands than GPU groups queue on
+#             the groups that free up (and avoid GPUs another nd x holds).  An --env-file applies to the commands
+#             after it.  Each gets ND_X_I=<i>.  Per command, as it ends: ND_X cmd=<i> rc= gpus= secs= profile=
+#             log=<ART>/jobs/x_<N>_<time>/cmd<i>.log and its last lines (ND_X_TAIL, 3); then
+#             ND_X_FAN_DONE n= ok= failed= secs=; exit 0 when every command did.
 #   nd info                the resolved layers, image and paths; GPU_IDS (profile or env: the GPUs this run may use,
 #                          as runtime indexes or PCI addresses such as 0000:05:00.0) and a table of this node's
 #                          runtime index -> PCI address. The runtime's order is not rocm-smi / amd-smi's.
@@ -461,6 +481,9 @@ case $sub in
       stop) sch_stop "$id"
             f=$(nd_jobs_dir)/$1.job; [ -w "$f" ] && echo "stopped=$(date -Is)" >> "$f" ;;
     esac ;;
+
+  session) source "$ND_LIB_DIR/session.sh"; nd_session "$@"; exit $? ;;
+  x) source "$ND_LIB_DIR/session.sh"; nd_x "$@"; exit $? ;;
 
   *) nd_die "unknown subcommand $sub (nd --help)" ;;
 esac

@@ -31,6 +31,14 @@ means>"` (a `--step` job ledgers its own result line).
 * Profile, once: `scripts/nd profile <site> --art <ARTIFACT_DIR> IMAGE=<image@digest> [EXTRA_ENV="K=V .."]`
   (a run script that starts its own container: its image to `IMAGE`, its `-e K=V` to `EXTRA_ENV`; the command
   inside the container with `$ND_REPO` / `$ND_ART` paths). A second image (REF): another `--art <dir>/good`.
+* Many experiments (more than a couple): a **warm session** -- one node held for the investigation, each
+  experiment then starts in about a second instead of paying a job, a node start and maybe an image pull:
+  `ND_ENV=<ARTIFACT_DIR>/env.sh scripts/nd session start --images <ARTIFACT_DIR>/good/env.sh` (prints
+  `ND_SESSION=<id> NODE=<host> IMAGES=ready`), then `scripts/nd x [--gpus 0] [--env-file <REF env.sh>] -- '<cmd>'`
+  (output, then `ND_X rc=..`). Several hypotheses at once: `scripts/nd x --fan '<cmd1>' '<cmd2>' ...
+  [--env-file <REF env.sh>] '<cmd3>' ...` -- each on its own GPU, the rest queued, one `ND_X cmd=<i> rc=..` line
+  and the last lines per command. It holds a whole node even while idle: `scripts/nd session stop` at the end
+  (it also ends by itself at `--time`, default 3 h). Details: `env.md` *Warm session*.
 * A job: `ND_ENV=<ARTIFACT_DIR>/env.sh scripts/nd submit --name <n> --gpus 8 [--exclusive] [--step <s>] --wait 240
   -- exec.sh -- '<cmd>'`, then `scripts/nd wait <n> --max 240` until DONE (one foreground wait per call). Your own
   test scripts go under `<ARTIFACT_DIR>/` and run as `python3 $ND_ART/<path>` inside the job.

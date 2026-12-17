@@ -119,6 +119,21 @@ nd_load_profile() {
   source "$ND_LIB_DIR/sched_$SCHED.sh"
 }
 
+# nd_profile_unset_args <profile file>...: `-u KEY` for every key those files set, and for what
+# nd_load_profile derives (ND_ENV ND_ART_HOST SCHED RUNTIME) -- `env <these> ND_ENV=<other> nd ...` runs
+# under the other profile alone.  An already loaded profile's values are exported, and a caller's value wins
+# over a file's: without it a second image's command ran in the first profile's IMAGE.
+nd_profile_unset_args() {
+  local f line; local -A k=([ND_ENV]=1 [ND_ART_HOST]=1 [SCHED]=1 [RUNTIME]=1)
+  for f in "$@"; do
+    [ -r "$f" ] || continue
+    while IFS= read -r line || [ -n "$line" ]; do
+      [[ ${line%%#*} =~ ^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)= ]] && k[${BASH_REMATCH[1]}]=1
+    done < "$f"
+  done
+  for f in "${!k[@]}"; do printf -- '-u %s ' "$f"; done
+}
+
 # ---- helpers shared by the runtimes ---------------------------------------------
 nd_slug() { tr '/:@' '___' <<< "$1"; }
 
