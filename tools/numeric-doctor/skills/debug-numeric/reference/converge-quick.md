@@ -48,7 +48,8 @@ the copy>'`. At most 3. `$LG end step1`.
 
 ```bash
 $LG start step2
-CMD='<A command>' SEEDS=3 ARMS='A REF' [SETS='VAR=VALUE'] [REF_ARGS='...' REF_PLAIN=1] \
+CMD='<A command>' SEEDS=3 ARMS='A REF' GPUS_PER_RUN=<GPUs one run uses: 8 for a torchrun of 8> \
+  [SETS='VAR=VALUE'] [REF_ARGS='...' REF_PLAIN=1] [MIN_EFFECT='gnorm=<the reported gap / 2>' when it is under 10% gnorm / 1% loss] \
   [ARGS_ARMS='<name>=<args>'] [CMD_ARMS='<name>=<command>'] [CURVES=log LOGRE='loss=<regex (step, value)>'] \
   ND_ENV=<ARTIFACT_DIR>/env.sh nd submit --name converge --gpus 8 --exclusive --step step2 --wait 200 -- diff_wave.sh
 ND_ENV=<ARTIFACT_DIR>/env.sh nd wait converge --max 240     # repeat until DONE
@@ -56,8 +57,9 @@ ND_ENV=<ARTIFACT_DIR>/env.sh nd wait converge --max 240     # repeat until DONE
 ```
 
 `CURVES=log` when the trainer prints its loss but never calls `clip_grad_norm_` or a scalar `backward()` the tap
-sees (Megatron, a custom loop); `LOGRE` a regex with groups (step, value), one per metric line. Ledger the
-result line and `grep CONVERGE_ <dir>/curve.txt`. `$LG end step2`.
+sees (Megatron, a custom loop); `LOGRE` a regex with groups (step, value), one per metric line. Leave `PAIRED`
+unset: a `NOISE_TOO_HIGH` is re-judged in the other pairing mode by the wave itself (`CONVERGE_REJUDGED`) -- no
+hand re-judging, no second wave for it. Ledger the result line and `grep CONVERGE_ <dir>/curve.txt`. `$LG end step2`.
 
 | result | next |
 |---|---|

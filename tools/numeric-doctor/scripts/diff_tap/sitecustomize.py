@@ -596,13 +596,23 @@ def _flush_steps():
                 cur = torch.cuda.current_stream(d)
                 for s in {q[k][3] for k in ks if q[k][3] is not None and q[k][3] != cur}:
                     cur.wait_stream(s)                   # a scalar made on another stream: ordered before the read
-            got = torch.stack([q[k][2].to(d) for k in ks]).tolist()
+            try:
+                got = torch.stack([q[k][2].to(d) for k in ks]).tolist()
+            except Exception:                            # noqa: BLE001 -- one unreadable scalar must not cost the rest
+                got = []
+                for k in ks:
+                    try:
+                        got.append(q[k][2].reshape(1).tolist()[0])
+                    except Exception:                    # noqa: BLE001
+                        got.append(None)
             for k, x in zip(ks, got):
                 vals[k] = x
     except Exception as e:                               # noqa: BLE001 -- the tap never stops the run
         _say("step tap: reading %d queued scalars failed: %r" % (len(q), e))
         return
     for (i, field, _, _), x in zip(q, vals):
+        if x is None:
+            continue
         rec = {"kind": "step", "i": i, field: _f(x)}
         if field == "loss":
             _emit(rec)
@@ -684,7 +694,20 @@ def _patch_torch(torch):
             last = _S.get("last_step")
             if last is not None and _OUT and torch.is_tensor(n):
                 try:
-                    _defer(torch, last, "gnorm", n)
+                    v = n
+                    if hasattr(n, "to_local") and hasattr(n, "placements"):
+                        # FSDP2 / DTensor (2026-12-17: .tolist() refused it and the whole batch of records was lost):
+                        # a replicated norm is its local value; a partial one needs every rank -- the tap runs on rank
+                        # 0 only, so it is not recorded (the loss still is; CURVES=log reads the trainer's own line)
+                        if all(type(p).__name__ == "Replicate" for p in n.placements):
+                            v = n.to_local()
+                        else:
+                            v = None
+                            if not _S.get("dtensor_gnorm_said"):
+                                _S["dtensor_gnorm_said"] = True
+                                _say("step tap: the grad norm is a partial DTensor -- not recorded (loss only)")
+                    if v is not None:
+                        _defer(torch, last, "gnorm", v)
                 except Exception:
                     pass
             return n

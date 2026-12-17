@@ -40,8 +40,8 @@ a2=$(printf '%s\n' "$out" | grep -c 'DIFF_ARM_DONE A2')
 wave() { (cd "$T" && ND_REPO_HOST=$T/repo ND_ART_HOST=$T/art NGPUS=8 RUNTIME=native FRAMEWORK=torch SEEDS=3 \
   CMD='python3 train.py --seed $ND_SEED' "$@" bash "$R/scripts/jobs/diff_wave.sh" 2>&1); }
 race=$(SCEN=race wave env ARMS='A REF')
-refw=$(SCEN=race GOODIMG=1 wave env ARMS=REF REF_PLAIN=1 OUT=$T/art/diff/goodimg | tail -n 1)
-img=$(SCEN=race wave env ARMS=A REF_FROM=$T/art/diff/goodimg | grep '^CONVERGE_WAVE_RESULT=' | tail -n 1)
+refw=$(SCEN=race GOODIMG=1 wave env SEEDS=5 ARMS=REF REF_PLAIN=1 OUT=$T/art/diff/goodimg | tail -n 1)
+img=$(SCEN=race wave env SEEDS=5 ARMS=A REF_FROM=$T/art/diff/goodimg | grep '^CONVERGE_WAVE_RESULT=' | tail -n 1)
 rm -rf "$T"
 fail=""
 printf '%s\n' "$race" | grep -q '^CONVERGE_NONDETERMINISTIC' || fail="$fail race:no-NONDETERMINISTIC"

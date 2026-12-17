@@ -345,8 +345,11 @@ def compare_arms(files_a, files_r, args, res_pats):
     per = {}
     for m in metrics:
         if all(m in r for r in ra + rr):
+            me = args.min_effect
+            if isinstance(me, dict):
+                me = me.get(m)                      # a metric not named keeps its default
             per[m] = compare_metric([r[m] for r in ra], [r[m] for r in rr], m, args.window, args.paired,
-                                    args.alpha, args.persist, args.min_effect)
+                                    args.alpha, args.persist, me)
     return per
 
 
@@ -390,6 +393,12 @@ def same_seed(f1, f2, res=None):
     return None, None
 
 
+def _min_effect(v):
+    if "=" not in v:
+        return float(v)
+    return {k.strip(): float(x) for k, _, x in (p.partition("=") for p in v.split(",") if p.strip())}
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--a", nargs="+", required=True, help="the user's configuration: one file per run (seed)")
@@ -402,7 +411,9 @@ def main(argv=None):
     p.add_argument("--window", type=int, help="steps per window (default: steps / %d)" % N_WINDOWS)
     p.add_argument("--alpha", type=float, default=ALPHA)
     p.add_argument("--persist", type=int, default=PERSIST)
-    p.add_argument("--min-effect", type=float, help="smallest gap that matters (log space for positive metrics)")
+    p.add_argument("--min-effect", type=_min_effect, metavar="X|METRIC=X,...",
+                   help="smallest gap that matters (log space for positive metrics): one value for every metric, or "
+                        "per metric (gnorm=0.025: the user's gap is a 5%% grad norm; loss keeps its 1%%)")
     p.add_argument("--json", help="write the full result (per-window rows) here")
     p.add_argument("--same-seed", action="append", default=[], metavar="NAME=F1,F2",
                    help="two runs of one arm with the same seed: are they bit-identical?")

@@ -127,7 +127,7 @@ fi
 # lockstep: REF writes the states the others load -- it runs first (several-GPU arms run one after the other)
 if [ "${LOCKSTEP:-0}" = 1 ]; then
   ref=(); rest=()
-  for l in "${ARMLINES[@]}"; do case ${l%%|*} in REF|REF.s*) ref+=("$l") ;; *) rest+=("$l") ;; esac; done
+  for l in "${ARMLINES[@]}"; do case ${l%%|*} in REF|REF.s*|REF.d*) ref+=("$l") ;; *) rest+=("$l") ;; esac; done
   ARMLINES=("${ref[@]}" "${rest[@]}")
 fi
 NG=$(nd_ngpus); SLOTS=$((NG / GPR)); [ "$SLOTS" -ge 1 ] || nd_die "GPUS_PER_RUN=$GPR > $NG GPUs on this node"
@@ -157,7 +157,8 @@ run_arm() { # run_arm <line> <gpu list>
   # shellcheck disable=SC2086
   for w in $envw; do envs+=(--env "$(eval "printf '%s' $w")"); done
   local cmd=$CMD
-  case $arm in REF|REF.s*) [ -n "${REF_ARGS:-}" ] && cmd="$CMD $REF_ARGS" ;; esac
+  # REF.d0 (the same-seed repeat) is REF too (2026-12-17: it ran A's command, and REF "differed" from itself)
+  case $arm in REF|REF.s*|REF.d*) [ -n "${REF_ARGS:-}" ] && cmd="$CMD $REF_ARGS" ;; esac
   local base=${arm%.s*}
   [ -n "${ARGARM[$base]:-}" ] && cmd="$CMD ${ARGARM[$base]}"
   [ -n "${CMDARM[$base]:-}" ] && cmd="${CMDARM[$base]}"
@@ -206,6 +207,7 @@ if [ "${SEEDS:-0}" -ge 2 ] 2>/dev/null; then
   fi
   args=(--a "${RA[@]}" --ref "${RR[@]}" --json "$OUT/curve.json")
   [ "${PAIRED:-0}" = 1 ] && args+=(--paired)
+  [ -n "${MIN_EFFECT:-}" ] && args+=(--min-effect "$MIN_EFFECT")   # the user's gap is smaller than 1% loss / 10% gnorm
   for x in A REF; do
     d=$OUT; [ $x = REF ] && [ -n "${REF_FROM:-}" ] && d=$REF_FROM
     [ -s "$(cf "$d" $x.s0)" ] && [ -s "$(cf "$d" $x.d0)" ] && args+=(--same-seed "$x=$(cf "$d" $x.s0),$(cf "$d" $x.d0)")
@@ -219,16 +221,21 @@ if [ "${SEEDS:-0}" -ge 2 ] 2>/dev/null; then
   done
   "$PY" "$ND_REPO_HOST/scripts/curve_compare.py" "${args[@]}" | tee "$OUT/curve.txt"
   v=$(sed -n 's/^CONVERGE_RESULT=\([A-Z_]*\).*/\1/p' "$OUT/curve.txt")
-  # unpaired too weak, but seed i of every arm sees the same batches (ND_SEED sets the data order) and A repeats
-  # itself: judge the same runs paired too, instead of a second wave (2026-12-17: runs resubmitted the wave for it)
-  if [ "$v" = NOISE_TOO_HIGH ] && [ "${PAIRED:-0}" != 1 ] && [ "${#RA[@]}" -ge 3 ] && [ "${#RA[@]}" = "${#RR[@]}" ] \
-     && ! grep -q '^CONVERGE_SAME_SEED arm=A differs' "$OUT/curve.txt"; then
-    cp "$OUT/curve.txt" "$OUT/curve.unpaired.txt"
-    "$PY" "$ND_REPO_HOST/scripts/curve_compare.py" "${args[@]}" --paired > "$OUT/curve.txt"
-    vp=$(sed -n 's/^CONVERGE_RESULT=\([A-Z_]*\).*/\1/p' "$OUT/curve.txt")
-    echo "CONVERGE_PAIRED unpaired=NOISE_TOO_HIGH paired=$vp (the same runs; curve.unpaired.txt kept)"
-    grep '^CONVERGE_' "$OUT/curve.txt"
-    v=$vp
+  # NOISE_TOO_HIGH in one pairing mode: judge the same runs in the other, instead of a second wave (2026-12-17: one
+  # run resubmitted the wave to pair it; another ran paired, NOISE_TOO_HIGH, where unpaired said DIVERGE p=6e-6).
+  # Paired needs seed i of every arm on the same batches and a deterministic A; a decisive answer replaces it
+  if [ "$v" = NOISE_TOO_HIGH ] && [ "${#RA[@]}" -ge 3 ]; then
+    if [ "${PAIRED:-0}" = 1 ]; then other=(); mode=unpaired
+    elif [ "${#RA[@]}" = "${#RR[@]}" ] && ! grep -q '^CONVERGE_SAME_SEED arm=A differs' "$OUT/curve.txt"; then other=(--paired); mode=paired
+    else mode=""; fi
+    if [ -n "$mode" ]; then
+      a2=(); for x in "${args[@]}"; do [ "$x" = --paired ] || a2+=("$x"); done
+      "$PY" "$ND_REPO_HOST/scripts/curve_compare.py" "${a2[@]}" "${other[@]}" > "$OUT/curve.$mode.txt"
+      vo=$(sed -n 's/^CONVERGE_RESULT=\([A-Z_]*\).*/\1/p' "$OUT/curve.$mode.txt")
+      echo "CONVERGE_REJUDGED $mode=$vo (the same runs; curve.$mode.txt)"
+      case $vo in DIVERGE|SAME) cp "$OUT/curve.txt" "$OUT/curve.first.txt"; cp "$OUT/curve.$mode.txt" "$OUT/curve.txt"
+        grep '^CONVERGE_' "$OUT/curve.txt"; v=$vo ;; esac
+    fi
   fi
   sw=$(sed -n 's/^CONVERGE_SWITCH=\([^ ]*\).*/\1/p' "$OUT/curve.txt")
   ssa=$(sed -n 's/^CONVERGE_SAME_SEED arm=A \([a-z_]*\)\( step=\([0-9]*\)\)\{0,1\}.*/\1@\3/p' "$OUT/curve.txt")

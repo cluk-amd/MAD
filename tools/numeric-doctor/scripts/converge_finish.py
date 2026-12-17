@@ -159,6 +159,7 @@ def main(argv=None):
     esc = sh(os.path.join(HERE, "result_card.py"), "escalate", art)
 
     table = sh(os.path.join(HERE, "ledger.py"), led, "table")
+    locate = os.path.isfile(led) and "TELEMETRY_RESULT" in open(led).read()
     rep = ["# Convergence investigation -- %s" % os.path.basename(art), "",
            "## Verdict", "", "The run converges worse than its reference because of **%s** (%s): %s" % (
                where, a.component, a.mechanism), "",
@@ -167,8 +168,9 @@ def main(argv=None):
            "## Fix", "", "%s: %s%s" % (a.fix_kind, ", ".join(a.change),
                                        ("; alternatives: " + ", ".join(a.alt)) if a.alt else ""),
            "Validated on the model by the wave above (the arm is the fix, k seeds, SAME as REF).", "",
-           "## Not done", "", "No Locate, lockstep, capture or reproducer package: the arm that disables the cause "
-           "closes the gap, which is the per-factor experiment. Steps 3-6 skipped (ledger).", "",
+           "## Not done", "", ("No " if not locate else "") + "Locate" + (" ran (ledger) but no" if locate else ",") +
+           " lockstep, capture or reproducer package: the arm that disables the cause closes the gap, which is the "
+           "per-factor experiment. Steps 3-6 skipped (ledger).", "",
            "## Time per step", "", table, "", "## Result card", "", "`result.json`: " + chk.splitlines()[-1] if chk else ""]
     rp = os.path.join(art, "report.md")
     open(rp, "w").write("\n".join(rep) + "\n")
