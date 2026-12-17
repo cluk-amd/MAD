@@ -20,6 +20,12 @@ deepen (by what the probe found):
        weakest CLEAN mutator localised per site (<mutator>_each).
     3. a persistent overlay (fix_overlay.py) for the minimal CLEAN patch.
   no GEMM key (a compiled / Triton module) -> scripts/kernel_diff.py when it exists (KDIFF_ARGS overrides its args).
+  an op outside every module (the op check WRONG) -> its op capsule (<probe>/A/opcheck_<op>_<i>.pt, nd_opcheck.py) is
+    one more WRONG capsule (replayed alone; scripts/op_replay.py judges it): a stock replay of --op-iters first (WRONG
+    in each, bit-identical: deterministic -> the sweep runs --op-iters iterations), the same sweep over its key, the patch
+    sweep unless its default is WRONG in every iteration, bit-identical, with the op check's bound flag (near=2^k) --
+    a wait / barrier mutation addresses a race, not a bound (--patch-deterministic: run it anyway); no op capsule
+    (the call was over the size cap) -> the op re-run on random data of its shapes names its solution (`opid`).
   Writes <out>/deepen.json; last lines
     KERNEL_DEEPEN_CANDS='<name>=<VAR=V ..>;..'          (paste as CANDS= for kernel_fix.sh and ENV_ARMS= for the wave)
     KERNEL_DEEPEN_RESULT=<GEMM|COMPILED|NO_TARGET|ERROR> ... json=<out>/deepen.json
@@ -61,9 +67,20 @@ def log(*x):
 ROW = re.compile(r"^MODULE_PROBE module=(\S+) variant=(\S+) contend=(\S+) MODCHECK_REPLAY_RESULT=(\w+)(?: bad=(\d+)/(\d+))?")
 
 
+def op_capsules(d):
+    """The op check's capsules in a probe dir (rank 0): [<stem>, ..] (opcheck_<op>_<i>)."""
+    return sorted(os.path.basename(f)[:-3] for f in glob.glob(os.path.join(d, "A", "opcheck_*.pt"))
+                  if not re.search(r"\.r\d+\.pt$", f))
+
+
+def is_op(mod):
+    return (mod or "").startswith("opcheck_")
+
+
 def read_probe(d):
     """{'rows': [(module, variant, contend, verdict, bad, n)], 'result': line, 'op_result': line, 'wrong': {module:
-    {'gated', 'modes', 'fixed_by', 'bad', 'n'}}, 'first': module} from <probe>/probe.txt (+ opprobe.txt)."""
+    {'gated', 'modes', 'fixed_by', 'bad', 'n'}}, 'first': module} from <probe>/probe.txt (+ opprobe.txt). With the
+    op check WRONG, each op capsule is a WRONG capsule too (gated=no: the op check judged the run's own call)."""
     out = {"rows": [], "result": None, "op_result": None, "wrong": {}, "first": None, "dir": d}
     f = os.path.join(d, "probe.txt")
     txt = open(f).read().splitlines() if os.path.isfile(f) else []
@@ -96,6 +113,9 @@ def read_probe(d):
                         and r[2] in modes and r[3] == "CLEAN"})
         worst = max(base, key=lambda r: (r[3] == "WRONG", r[4] / float(r[5] or 1)))
         out["wrong"][mod] = {"gated": gated, "modes": modes, "fixed_by": fixed, "bad": worst[4], "n": worst[5]}
+    if (out["op_result"] or "").startswith("OP_PROBE_RESULT=WRONG"):
+        for c in op_capsules(d):
+            out["wrong"][c] = {"gated": "no", "modes": ["none"], "fixed_by": [], "bad": 1, "n": 1, "op": True}
     m = re.search(r"MODULE_PROBE_RESULT=WRONG module=(\S+)", out["result"] or "")
     out["first"] = m.group(1) if m else (sorted(out["wrong"], key=lambda k: -out["wrong"][k]["bad"])[:1] or [None])[0]
     return out
@@ -113,6 +133,8 @@ def replay_mode(probe, module=None):
 
 
 def capsule_of(probe, mod):
+    if is_op(mod):
+        return os.path.join(probe["dir"], "A", "%s.pt" % mod)
     return os.path.join(probe["dir"], "A", "modcheck_%s.pt" % mod)
 
 
@@ -202,9 +224,12 @@ def record_keys(cap, out, gpu):
     os.makedirs(d, exist_ok=True)
     for f in glob.glob(os.path.join(d, "untuned*.csv")):
         os.remove(f)
+    prof = os.path.join(d, "prof64.log")
+    if os.path.isfile(prof):
+        os.remove(prof)
     env = ("PYTORCH_TUNABLEOP_ENABLED=1 PYTORCH_TUNABLEOP_TUNING=0 PYTORCH_TUNABLEOP_RECORD_UNTUNED=1 "
-           "PYTORCH_TUNABLEOP_UNTUNED_FILENAME=%s PYTORCH_TUNABLEOP_FILENAME=%s"
-           % (os.path.join(d, "untuned.csv"), os.path.join(d, "none.csv")))
+           "PYTORCH_TUNABLEOP_UNTUNED_FILENAME=%s PYTORCH_TUNABLEOP_FILENAME=%s HIPBLASLT_LOG_MASK=64 "
+           "HIPBLASLT_LOG_FILE=%s" % (os.path.join(d, "untuned.csv"), os.path.join(d, "none.csv"), prof))
     rc, txt, secs = sh("python3 %s --worker once %s %s" % (os.path.join(HERE, "gemm_solution_sweep.py"), shlex.quote(cap),
                                                           os.path.join(d, "info.json")),
                        gpu, os.path.join(d, "record.log"), 1800, "env " + env)
@@ -216,7 +241,17 @@ def record_keys(cap, out, gpu):
                 k = "%s,%s" % (p[0], p[1])
                 if k not in keys:
                     keys.append(k)
-    return {"keys": keys, "rc": rc, "seconds": round(secs), "error": None if rc == 0 else
+    # the solution the default heuristic dispatches per key (the log is complete once the process has exited)
+    dflt = {}
+    try:
+        import gemm_solution_sweep as gs
+        rows = gs.parse_prof(open(prof).read()) if os.path.isfile(prof) else []
+        for k in keys:
+            ss = gs.solutions_for(rows, k.split(",", 1)[1])
+            dflt[k] = ss.pop() if len(ss) == 1 else (sorted(ss) or [None])[-1]
+    except Exception:                                                  # noqa: BLE001 -- the keys stand without it
+        pass
+    return {"keys": keys, "defaults": dflt, "rc": rc, "seconds": round(secs), "error": None if rc == 0 else
             " | ".join(txt.strip().splitlines()[-3:])[:300]}
 
 
@@ -264,7 +299,8 @@ def wrong_kernels(sweeps):
         for r in j.get("rows", []):
             if r.get("default") and r.get("verdict") == "WRONG":
                 out.append({"key": r["key"], "op": r["key"].split(",")[0], "sol": r["sol"], "kernel": r.get("kernel"),
-                            "bad": r.get("bad", 0), "n": r.get("n", 0), "results": kr.get(r["key"]) or [],
+                            "bad": r.get("bad", 0), "n": r.get("n", 0), "nondet": r.get("nondet", 0),
+                            "results": kr.get(r["key"]) or [],
                             "capsule": s["capsule"], "module": s["module"]})
     out.sort(key=lambda w: -(w["bad"] / float(w["n"] or 1)))
     return out
@@ -379,8 +415,14 @@ def deepen(a):
         mods = [a.module] + [m for m in mods if m != a.module]
     mods = [m for m in mods if os.path.isfile(capsule_of(probe, m))]
     gpus = gpu_list(a.gpus)
+    opcaps = [m for m in mods if is_op(m)]
     if (probe["op_result"] or "").startswith("OP_PROBE_RESULT=WRONG"):
-        res["op"] = op_identify(probe, out, gpus[0])
+        res["op"] = op_from_probe(probe)
+        if not opcaps:
+            # no op capsule (over the size cap, or an older probe): the solution its shapes dispatch on random data
+            log("KERNEL_DEEPEN_OP no op capsule in %s/A (opcheck_*.pt): the op re-run on random data of its shapes"
+                % probe["dir"])
+            res["op"] = op_identify(probe, out, gpus[0])
         save()
     if not mods:
         save()
@@ -409,11 +451,31 @@ def deepen(a):
     recs = pool(mods, gpus, lambda m, g: record_keys(capsule_of(probe, m), out, g))
     res["keys"] = {m: r.get("keys", []) for m, r in zip(mods, recs)}
     res["timing"]["keys"] = round(time.time() - t)
+    res["defaults"] = {m: r.get("defaults") or {} for m, r in zip(mods, recs)}
     for m, r in zip(mods, recs):
-        log("KERNEL_DEEPEN_KEYS module=%s keys=%d%s" % (m, len(r.get("keys", [])),
-                                                         " error=%s" % r["error"] if r.get("error") else ""))
+        log("KERNEL_DEEPEN_KEYS module=%s keys=%d%s%s" % (
+            m, len(r.get("keys", [])), "".join(" %s:sol=%s" % (k, (r.get("defaults") or {}).get(k)) for k in
+                                               r.get("keys", [])) if is_op(m) else "",
+            " error=%s" % r["error"] if r.get("error") else ""))
+        if is_op(m) and res.get("op") is not None and r.get("keys"):
+            k0 = r["keys"][0]
+            res["op"].update(capsule=capsule_of(probe, m), key=k0, sol=(r.get("defaults") or {}).get(k0))
+            log("KERNEL_DEEPEN_OP capsule=%s op=%s shapes=%s key=%s sol=%s near=%s first_bad_bytes=%s" % (
+                os.path.basename(capsule_of(probe, m)), res["op"].get("op"), res["op"].get("shapes"), k0,
+                res["op"].get("sol"), res["op"].get("near") or "-", res["op"].get("first_bad_bytes") or "-"))
     rargs = "--dynamic" if dynamic else ""
     allkeys = [k for m in mods for k in res["keys"][m]]
+    # an op capsule WRONG in every one of a few replays, bit-identical, is deterministic: the sweep needs no more
+    # iterations than that to tell WRONG from CLEAN (a huge output's replay costs a large fraction of a second per iteration)
+    iters = {}
+    for m in [m for m in mods if is_op(m) and res["keys"].get(m)]:
+        r = op_rate(capsule_of(probe, m), out, gpus[0], a.op_iters)
+        res.setdefault("op_rate", {})[m] = r
+        det = r.get("n") and r["bad"] == r["n"] and r.get("identical") == r["n"]
+        iters[m] = a.op_iters if det and not a.patch_deterministic else a.iters
+        log("KERNEL_DEEPEN_OP_RATE capsule=%s bad=%s/%s identical=%s/%s deterministic=%s -> sweep iters=%d%s" % (
+            m, r.get("bad"), r.get("n"), r.get("identical"), r.get("n"), "yes" if det else "no", iters[m],
+            " (%s)" % r["line"][:160] if r.get("line") else ""))
     if not allkeys:
         return deepen_compiled(a, res, probe, mods, contend, dynamic, save)
 
@@ -440,7 +502,7 @@ def deepen(a):
             continue
         krx = "^(%s)$" % "|".join(re.escape(k) for k in keys)
         args = ["python3", os.path.join(HERE, "gemm_solution_sweep.py"), capsule_of(probe, m), "--contend",
-                contend, "--iters", str(a.iters), "--max-per-key", str(a.max_per_key), "--budget-min",
+                contend, "--iters", str(iters.get(m, a.iters)), "--max-per-key", str(a.max_per_key), "--budget-min",
                 str(a.budget_min), "--gpus", ",".join(map(str, gs)), "--out", so]
         if len(plan) > 1 or len(keys) < len(res["keys"][m]):
             args += ["--keys", krx]
@@ -472,8 +534,21 @@ def deepen(a):
     # 3. the patch sweep on the WRONG family's default kernel(s)
     wk = wrong_kernels(res["sweeps"])
     res["wrong_kernels"] = wk
+    if (res.get("op") or {}).get("key"):
+        o = res["op"]
+        o["kernel"] = next((w["kernel"] for w in wk if w["key"] == o["key"]), None) or o.get("kernel")
+        if o.get("sol") is None:
+            o["sol"] = next((w["sol"] for w in wk if w["key"] == o["key"]), None)
     res["patch"] = []
     for w in ([] if a.no_patch else wk[:a.patch_top]):
+        if is_op(w.get("module")) and not a.patch_deterministic and w["n"] and w["bad"] == w["n"] \
+                and not w.get("nondet") and (res.get("op") or {}).get("near"):
+            log("KERNEL_DEEPEN_PATCH_SKIP sol=%s bad=%s/%s nondet=0 near=%s: WRONG in every iteration, bit-identical, "
+                "at a bound -- a wait / barrier mutation addresses a race (PATCH_DETERMINISTIC=1: run it anyway)"
+                % (w["sol"], w["bad"], w["n"], res["op"]["near"]))
+            res["patch"].append({"key": w["key"], "sol": w["sol"], "kernel": w["kernel"], "rows": [], "minimal": [],
+                                 "skipped": "deterministic bound"})
+            continue
         t = time.time()
         try:
             pr = patch_sweep(a, w, out, gpus, contend, dynamic)
@@ -497,6 +572,21 @@ def deepen(a):
         log("KERNEL_DEEPEN no WRONG GEMM solution: the kernel diff on the module's other kernels")
         return deepen_compiled(a, res, probe, mods, contend, dynamic, save)
     return 0
+
+
+def op_rate(cap, out, gpu, iters):
+    """The op capsule's stock replay, a few iterations: {bad, n, identical, line}."""
+    d = os.path.join(out, "rate_" + os.path.splitext(os.path.basename(cap))[0])
+    os.makedirs(d, exist_ok=True)
+    rc, txt, secs = sh("python3 %s %s --iters %d" % (os.path.join(HERE, "modcheck_replay.py"), shlex.quote(cap), iters),
+                       gpu, os.path.join(d, "replay.log"), 1800)
+    mm = list(RES.finditer(txt))
+    ident = re.search(r"^MODCHECK_REPLAY result=out .*?identical=(\d+)/(\d+)", txt, re.M)
+    if not mm:
+        return {"bad": None, "n": None, "identical": None, "seconds": round(secs), "rc": rc,
+                "line": " | ".join(txt.strip().splitlines()[-2:])[:300]}
+    return {"verdict": mm[-1].group(1), "bad": int(mm[-1].group(2)), "n": int(mm[-1].group(3)),
+            "identical": int(ident.group(1)) if ident else None, "seconds": round(secs), "line": mm[-1].group(0)}
 
 
 def patch_sweep(a, w, out, gpus, contend, dynamic):
@@ -557,6 +647,23 @@ def patch_sweep(a, w, out, gpus, contend, dynamic):
 OPLINE = re.compile(r"^OP_PROBE op=(\S+) .*?shapes=(\[.*?\]\]) dtype=(\w+)")
 
 
+def op_from_probe(probe):
+    """The op line of the op check: {op, shapes, dtype, near, first_bad_bytes, line}."""
+    rl = probe["op_result"] or ""
+    op = (re.search(r"\bop=(\S+)", rl) or [None, None])[1]
+    shapes = (re.search(r"\bshapes=(\[.*?\]\])", rl) or [None, None])[1]
+    dtype = None
+    f = os.path.join(probe["dir"], "opprobe.txt")
+    for ln in (open(f).read().splitlines() if os.path.isfile(f) else []):
+        m = OPLINE.match(ln)
+        if m and m.group(1) == op and (shapes is None or m.group(2) == shapes) and ln.rstrip().endswith("WRONG"):
+            shapes, dtype = m.group(2), m.group(3)
+            break
+    return {"op": op, "shapes": shapes, "dtype": dtype or "bfloat16", "line": rl,
+            "near": (re.search(r"\bnear=(\S+)", rl) or [None, None])[1],
+            "first_bad_bytes": (re.search(r"\bfirst_bad_bytes=(\d+)", rl) or [None, None])[1]}
+
+
 def op_identify(probe, out, gpu):
     """The op case (no capsule): the op the op check found WRONG, re-run once on random data of its shapes under the
     hipBLASLt profile log -> the solution it dispatches and its kernel name (and the bound the check flagged)."""
@@ -582,6 +689,17 @@ def op_identify(probe, out, gpu):
         gpu, os.path.join(d, "opid.log"), 1800,
         "env HIPBLASLT_LOG_MASK=64 HIPBLASLT_LOG_FILE=%s" % os.path.join(d, "prof64.log"))
     j = json.load(open(os.path.join(d, "opid.json"))) if os.path.isfile(os.path.join(d, "opid.json")) else {}
+    if j and j.get("sol") is None and os.path.isfile(os.path.join(d, "prof64.log")):
+        # hipBLASLt writes its log at exit: read here, after the worker ended
+        import gemm_solution_sweep as gs
+        rows = gs.parse_prof(open(os.path.join(d, "prof64.log")).read())
+        sols = sorted({x.get("solution_index") for x in rows if x.get("solution_index") is not None})
+        if sols:
+            j["sols"], j["sol"] = sols, sols[-1]
+            try:
+                j["kernel"] = gs.load_catalog(j.get("arch") or "").get(j["sol"])
+            except Exception:                                          # noqa: BLE001
+                pass
     r.update({k: j.get(k) for k in ("sol", "sols", "kernel", "arch")})
     r["seconds"] = round(secs)
     if not j:
@@ -664,6 +782,8 @@ def summary(res):
         log("KERNEL_DEEPEN_WRONG_DEFAULT key=%s sol=%s bad=%s/%s results=%s kernel=%s" % (
             w["key"], w["sol"], w["bad"], w["n"], ",".join(w["results"]) or "-", (w["kernel"] or "?")[:120]))
     for p in res.get("patch") or []:
+        if p.get("skipped"):
+            continue
         for r in p["rows"]:
             log("KERNEL_DEEPEN_PATCH sol=%s mut=%s outcome=%s bad=%s/%s base=%s sites=%s changed=%s served=%s%s" % (
                 p["sol"], r["name"], outcome(r), r.get("hits"), r.get("runs"), r.get("baseline"), r.get("sites"),
@@ -674,6 +794,11 @@ def summary(res):
     log("KERNEL_DEEPEN_CANDS='%s'" % ";".join("%s=%s" % kv for kv in res["candidates"].items()))
     wk = res.get("wrong_kernels") or []
     pmin = [m for p in res.get("patch") or [] for m in p.get("minimal") or []]
+    o = res.get("op") or {}
+    if o.get("capsule"):
+        log("KERNEL_DEEPEN_OP_RESULT op=%s key=%s sol=%s near=%s kernel=%s capsule=%s" % (
+            o.get("op"), o.get("key"), o.get("sol"), o.get("near") or "-", (o.get("kernel") or next(
+                (w["kernel"] for w in wk if w["key"] == o.get("key")), None) or "?")[:160], o["capsule"]))
     log("KERNEL_DEEPEN_RESULT=GEMM wrong_defaults=%s patch_clean=%s pin_file=%s time=%ss json=%s" % (
         ",".join("%s:%s" % (w["op"], w["sol"]) for w in wk) or "none", ",".join(pmin) or "none",
         res.get("pin_file") or "-", res["timing"].get("total"), os.path.join(os.path.dirname(res["sweeps"][0]["out"]),
@@ -797,6 +922,10 @@ def main(argv=None):
     d.add_argument("--patch-iters", type=int, default=300)
     d.add_argument("--patch-top", type=int, default=1)
     d.add_argument("--no-patch", action="store_true")
+    d.add_argument("--op-iters", type=int, default=20,
+                   help="an op capsule: the stock replay's iterations; deterministic there -> the sweep's iterations")
+    d.add_argument("--patch-deterministic", action="store_true",
+                   help="an op capsule's deterministic WRONG default at a bound: run the patch sweep anyway")
     d.add_argument("--localise-max", type=int, default=16)
     d.add_argument("--fresh", action="store_true", help="sweep again even where a finished sweep is on disk")
     f.add_argument("--deepen")

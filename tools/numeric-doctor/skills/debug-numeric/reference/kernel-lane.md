@@ -18,7 +18,7 @@ By the probe's finding, its contention / dynamic compile (`gated=`) carried to e
 capsule (pin files merged), then the **patch sweep** on the WRONG family's default kernel (waits, barriers incl.
 growth and back edges, one mutator per GPU, the module replay as the trial), the weakest CLEAN mutator localised per
 site, an overlay of the minimal CLEAN patch; **no GEMM** (compiled / Triton) -> `scripts/kernel_diff.py` (bad vs
-fixing build) when present; **an op outside every module** -> *The op case*.
+fixing build) when present; **an op outside every module** -> its op capsule, the same path (*The op case*).
 
 ```
 KERNEL_DEEPEN_SOLSWEEP module=<m> keys=<n> SOLSWEEP_RESULT=WRONG_SET n=.. sols=.. common=.. families=.. shared=..
@@ -89,14 +89,34 @@ shape), what the minimal patch adds (a wait, a barrier, where). `--kind <c>=conf
 never a hand-written card. `card=` not OK: fix the named field,
 `result_card.py check`. The run ends there: the report's verdict line and its path.
 
-## The op case (no capsule)
+## The op case
 
-`KERNEL_DEEPEN_RESULT=OP op=<op> shapes=<..> sol=<idx> near=<..> kernel=<name>`: the op re-run on random data of its
-shapes dispatches solution `<idx>`. `near=2^k` (`first_bad_bytes=<B>`) = the wrong region starts within a row past
-2^k bytes of the output: a bound (an offset width, a buffer size), not rounding -- read that solution's store /
-buffer-descriptor bounds and offset arithmetic (`gpu_objects.py` disassembly, grep the stores), and run
-`gemm_shape_probe.py sweep` / `sentinel` at the bound (`step7-case-gemm.md` *Deterministic GEMM*, only that part).
-The fix job needs a capsule: probe the module that calls the op (`kernel_finish.py` refuses without a reproducer).
+The op check saves the worst WRONG call of each op signature as an **op capsule**, `<P>/A/opcheck_<op>_<i>.pt` (its
+inputs in the run's layout, the out= tensor's layout, no float64 output; `"capsule"` in `opcheck.jsonl`). The lane
+takes it as one more WRONG capsule, replayed alone: the deep job sweeps its key, the fix job judges every candidate
+on it, the package ships it (`repro-op-<op>_<i>`), `kernel_finish.py` takes it as the reproducer -- every command
+above unchanged. Its replay (`modcheck_replay.py <capsule>`) judges each call the way the op check did (sampled
+float64 rows; an out= tensor NaN-filled first, so never-written elements are wrong) and adds
+`OP_REPLAY worst rows_off=.. first_bad=row<r>,col<c>@<B>B near=2^k|-`.
+
+```
+KERNEL_DEEPEN_OP capsule=opcheck_<op>_<i>.pt op=<op> shapes=<..> key=<key> sol=<default idx> near=<2^k|-> first_bad_bytes=<B>
+KERNEL_DEEPEN_OP_RATE capsule=<..> bad=<k>/<N> identical=<n>/<N> deterministic=yes|no -> sweep iters=<N>
+KERNEL_DEEPEN_PATCH_SKIP sol=<idx> bad=<N>/<N> nondet=0 near=2^k: ...   (deterministic at a bound: no patch sweep)
+KERNEL_DEEPEN_OP_RESULT op=<op> key=<key> sol=<idx> near=<..> kernel=<name> capsule=<path>
+```
+
+`near=2^k` = the wrong region starts within a row past 2^k bytes of the output: a bound (an offset width, a buffer
+size), not rounding -- the sweep's `common=` / `families=` say which solutions cross it; read the WRONG default's
+store / buffer-descriptor bounds and offset arithmetic (`gpu_objects.py` disassembly, grep the stores), and
+`gemm_shape_probe.py sweep` / `sentinel` at the bound (`step7-case-gemm.md` *Deterministic GEMM*, only that part)
+when the shapes that fail matter. A default WRONG in every iteration, bit-identical, at such a bound skips the patch
+sweep (`PATCH_DETERMINISTIC=1` runs it). `--mechanism` names the bound; the card gets it as a condition.
+
+No op capsule (`capsule_skipped` in `opcheck.jsonl`: inputs over `ND_DIFF_OPCHECK_CAPSULE_MAX`, 4 GB):
+`KERNEL_DEEPEN_RESULT=OP op=.. sol=<idx>` from the op re-run on random data of its shapes (its layout may differ);
+raise the cap and probe again, else probe the module that calls the op -- `kernel_finish.py` refuses without a
+reproducer.
 
 ## Exceptions (only these send you to a big doc)
 

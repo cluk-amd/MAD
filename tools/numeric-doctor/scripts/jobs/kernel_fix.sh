@@ -8,6 +8,7 @@
 #     (the merged TunableOp pin file) and `patch` (the minimal CLEAN patch's overlay) -- and the stock call, on every
 #     WRONG capsule of the probe, one modcheck_replay.py process each, the probe's contention and --dynamic,
 #     ITERS iterations (scripts/kernel_lane.py fix);
+#   (a WRONG op capsule of the op check, opcheck_<op>_<i>.pt, is one more capsule: replayed alone)
 #   * GPU 0, at the same time: modcheck_package.sh on the probe's capsule (CONTEND = the probe's mode; SWITCH_ENV =
 #     PKG_SWITCH, default the first CANDS entry that names no file) -- the step-6 tarball, verified extracted.
 # The model side is ONE seeds wave with every candidate an arm, submitted in the same call (kernel-lane.md):
@@ -30,13 +31,14 @@ nd_job_init
 : "${PROBE_DIR:?PROBE_DIR=<ART>/diff/<the probe job>}"
 ART=${ND_ART_HOST:?no artifact dir: use the investigation env.sh as ND_ENV}
 [ -d "$PROBE_DIR" ] || PROBE_DIR=$ART/$PROBE_DIR
-[ -f "$PROBE_DIR/probe.txt" ] || nd_die "PROBE_DIR=$PROBE_DIR: no probe.txt"
+[ -f "$PROBE_DIR/probe.txt" ] || [ -f "$PROBE_DIR/opprobe.txt" ] || nd_die "PROBE_DIR=$PROBE_DIR: no probe.txt / opprobe.txt"
 DEEPEN=${DEEPEN:-$PROBE_DIR/kernel_lane/deepen.json}
 OUT=${OUT:-$PROBE_DIR/kernel_lane/fix}
 mkdir -p "$OUT" && chmod 777 "$OUT"
 NG=$(nd_ngpus)
 # the probe's module, its contention mode and dynamic flag (kernel_lane.py's reading of probe.txt)
 # (the package: the capsule that fails most often -- the deep job's first module -- else the probe's module)
+# (an op capsule -- opcheck_<op>_<i>, the op check's WRONG call outside every module -- is a capsule like a module's)
 read -r P_CONTEND P_DYN P_MOD < <(python3 -c 'import json, os, sys; sys.path.insert(0, sys.argv[1])
 import kernel_lane as k
 p = k.read_probe(sys.argv[2]); c, d = k.replay_mode(p)
@@ -44,6 +46,7 @@ j = json.load(open(sys.argv[3])) if os.path.isfile(sys.argv[3]) else {}
 print(c, int(d), (j.get("modules") or [p["first"] or "-"])[0])' "$ND_REPO_HOST/scripts" "$PROBE_DIR" "$DEEPEN")
 CONTEND=${CONTEND:-$P_CONTEND}
 PKG_MODULE=${PKG_MODULE:-$P_MOD}
+case $PKG_MODULE in opcheck_*) PKG_CAPSULE=$PROBE_DIR/A/$PKG_MODULE.pt ;; *) PKG_CAPSULE=$PROBE_DIR/A/modcheck_$PKG_MODULE.pt ;; esac
 PKG_AUTO=0
 if [ -z "${PKG_SWITCH+x}" ]; then   # the first candidate that is plain variables (a file path does not ship)
   PKG_SWITCH=$(printf '%s' "${CANDS:-}" | tr ';' '\n' | grep -v '/' | grep '=' | head -1 | cut -d= -f2-); PKG_AUTO=1
@@ -54,7 +57,7 @@ t0=$SECONDS
 pkg_pid=""
 if [ "${PKG:-1}" = 1 ] && [ "$PKG_MODULE" != - ]; then
   pc=$CONTEND; [ "$pc" = none ] || [ "$pc" = side-stream ] || [ "$pc" = process ] || pc=side-stream
-  ( CAPSULE=$PROBE_DIR/A/modcheck_$PKG_MODULE.pt CONTEND=$pc SWITCH_ENV=${PKG_SWITCH:-} STEP=${PKG_STEP:-step6[G1]} \
+  ( CAPSULE=$PKG_CAPSULE CONTEND=$pc SWITCH_ENV=${PKG_SWITCH:-} STEP=${PKG_STEP:-step6[G1]} \
       bash "$ND_REPO_HOST/scripts/jobs/modcheck_package.sh" > "$OUT/package.log" 2>&1 ) &
   pkg_pid=$!
   gl=$(seq -s, 1 $((NG - 1)))
@@ -96,7 +99,7 @@ PYEOF
   if [ -n "$best" ] && [ "$best" != "$PKG_SWITCH" ]; then
     echo "KERNEL_FIX_PACKAGE_RETRY first switch '$PKG_SWITCH' did not validate: rebuilding with '$best'"
     PKG_SWITCH=$best
-    ( CAPSULE=$PROBE_DIR/A/modcheck_$PKG_MODULE.pt CONTEND=$pc SWITCH_ENV=$PKG_SWITCH STEP=${PKG_STEP:-step6[G1]} \
+    ( CAPSULE=$PKG_CAPSULE CONTEND=$pc SWITCH_ENV=$PKG_SWITCH STEP=${PKG_STEP:-step6[G1]} \
         bash "$ND_REPO_HOST/scripts/jobs/modcheck_package.sh" > "$OUT/package.log" 2>&1 )
     pl=$(grep -h '^MODCHECK_PACKAGE_RESULT=' "$OUT/package.log" | tail -1)
     [ -n "$pl" ] || pl="MODCHECK_PACKAGE_RESULT=ERROR validate=- tarball=- ($(tail -1 "$OUT/package.log"))"
