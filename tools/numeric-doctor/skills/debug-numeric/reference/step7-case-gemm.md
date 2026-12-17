@@ -52,6 +52,14 @@ Reading it:
   this module's shapes are pinned (others keep the heuristic), and the file's `Validator` lines tie it to this
   torch / hipBLASLt / GPU -- another image is a new sweep.
 
+**What the WRONG solution's code does that a clean one's does not** -- with the sweep's clean pin (or any variable
+that makes the capsule CLEAN): `scripts/kernel_diff.py <capsule> --a '' --b 'PYTORCH_TUNABLEOP_ENABLED=1
+PYTORCH_TUNABLEOP_TUNING=0 PYTORCH_TUNABLEOP_FILENAME=<pin file>'` (1 GPU, ~1 min) disassembles both solutions'
+kernels and diffs their instruction classes (`step7-case-compiled.md` *A configuration fixes it* says how to read
+it). Two solutions differ in tile and schedule, so the diff is broad: compare the WRONG family's kernel with its
+CLEAN sibling that differs in one parameter (`common=` / `shared=`), and read the data-path, LDS, barrier and wait
+classes of the lead -- a lead, proved by the patch sweep's mutators, never by the diff alone.
+
 **Deterministic GEMM** (`mm`/`addmm`/`bmm`/`_grouped_mm` wrong or NaN on every run) --
 `scripts/gemm_shape_probe.py` (plain GEMMs; no `_scaled_mm` / FP8 mode -- for those write the
 same probes on `torch._scaled_mm` with the capsule's dtypes and scales), one cheap 1-GPU job per step, in this order
