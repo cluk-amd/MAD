@@ -113,6 +113,14 @@ SCRUBS = {
     # examples/training/kg_link_prediction_convergence (a real bug): likewise no passage of the tool tree states its
     # answer (2026-12-17 grep of the leak strings below: no hit outside validation/).
     'kg_link_prediction_convergence': {'tree': []},
+    # examples/training/{streaming_doc_lm,regime_surrogate_moe,code_decoder}_convergence (real bugs, held-out batch 2):
+    # no passage of the tool tree states their answers (2026-12-17 grep of the leak strings below outside validation/,
+    # artifacts/, tests/: only generic hits -- replay_nan_op.py's flash-attn vs SDPA mask-alignment docstring,
+    # math_refs.py / twins.py's forward reference of aiter's fused add + RMSNorm, a hex address in kernel_patch.py);
+    # the cards are outside the staged copy.
+    'streaming_doc_lm_convergence': {'tree': []},
+    'regime_surrogate_moe_convergence': {'tree': []},
+    'code_decoder_convergence': {'tree': []},
 }
 
 LEAKS = {
@@ -136,6 +144,15 @@ LEAKS = {
     'kg_link_prediction_convergence': ['pytorch#199483', 'issues/199483', 'pytorch#199484', 'pull/199484', 'c5000d8',
                                        '158281', 'coalesceValuesKernel', 'SparseCUDAApplyUtils', 'feature tile offset',
                                        'blockIdx.z * nsegments', 'kg_link_prediction_convergence.json'],
+    'streaming_doc_lm_convergence': ['pytorch#203417', 'issues/203417', 'pytorch#202673', 'issues/202673', '201930',
+                                     'aotriton#268', 'aotriton/pull/268', 'principal_diagonal_choice', 'calculate_swa',
+                                     'mha_all_aot', 'aligns top-left', 'anchored at the top-left',
+                                     'streaming_doc_lm_convergence.json'],
+    'regime_surrogate_moe_convergence': ['triton#13059', 'issues/13059', 'triton#13062', 'pull/13062', '75b01d7',
+                                         'getTotalLoopTripCount', 'RangeAnalysis.cpp', 'kDefaultMaxTripCount',
+                                         'trip-count product', 'regime_surrogate_moe_convergence.json'],
+    'code_decoder_convergence': ['aiter#8138', 'aiter/issues/8138', '_RMSNorm2dFwdWithAdd', 'residual_in gradient',
+                                 'residual-input gradient', 'drops the residual', 'code_decoder_convergence.json'],
     'next_item_recommender_convergence': ['hipBLASLt#2299', 'issues/2299', 'BufferOOB', 'allocPostLoopSrd',
                                           'solution 440767', 'drops stores', 'past 2 GiB',
                                           'num_records = 0x80000000'],

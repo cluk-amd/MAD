@@ -1,0 +1,87 @@
+{
+ "schema": 1,
+ "kind": "expected",
+ "artifact_dir": "expected:regime_surrogate_moe_convergence",
+ "example": "examples/training/regime_surrogate_moe_convergence",
+ "run_script": "examples/training/regime_surrogate_moe_convergence/run.sh",
+ "nan_signal": "convergence: loss vs the same run in the previous image (rocm/pytorch rocm7.14.1 ... pytorch_release_2.10.0)",
+ "priors": "-",
+ "skill_commit": "-",
+ "evidence": [
+  "upstream bug triton-lang/triton#13059 (closed; fixed by triton-lang/triton#13062 'Saturate nested loop trip count in range analysis', merged 2026-12-10, 75b01d7 -- in no release yet): on AMD (gfx950), a kernel with three nested tl.range loops with runtime bounds and a tl.dot in the innermost one returns wrong results at num_stages >= 2 (the AMD default is 2); num_stages=1 is right. TritonIntegerRangeAnalysis::getTotalLoopTripCount (third_party/amd/lib/Analysis/RangeAnalysis.cpp) multiplies the trip-count upper bounds of the enclosing loops (kDefaultMaxTripCount + 1 for each runtime bound) with no overflow check; the product wraps int64 and the analysis folds a comparison in the software-pipelined loop wrongly. Regression window per the issue: Triton 3.6.0 / 3.7.1 clean, 3.8.0 / 3.9.0 wrong",
+  "op probe (artifacts 2026-12-17-heldout2, jobs 190143 / 190170 / 190195): the issue's kernel max error 221.9 / 218.4 at num_stages 2 / 3 vs 0.50 at 1, in Triton 3.8.0 (rocm/pytorch 2.12-2.14) and 3.9.0 (2.15); 0.50 at every num_stages in Triton 3.6.0 (2.10 images); a masked grouped GEMM like the script's (runtime per-expert row count) at num_stages 2: every row wrong, relative error 0.87-0.98, num_warps 4 or 8",
+  "the model's path: grouped_mm_kernel (train_moe.py) has the three runtime loops (rows of the expert, output columns, K) and is launched without num_stages, i.e. 2: the experts' forward GEMMs (256 -> 512, 512 -> 256) and the input-gradient GEMMs are wrong from step 0 (step-0 loss 1.262 vs 1.255) -- deterministic, so the network partly adapts to the wrong function; no NaN, the loss ends ~2.7x higher",
+  "the example's runs, 1500 steps, 8 experts top-1, mean training loss of the last 100 steps / held-out loss (job 190294): seed 0 current 0.3467/0.3442 vs previous 0.1296/0.1283; seed 1 0.3554/0.3531 vs 0.1311/0.1298; seed 2 0.3518/0.3496 vs 0.1323/0.1303; seed 3 0.3561/0.3545 vs 0.1330/0.1317; current seed 0 repeated bit-identical (job 190314) and the same through the example's run.sh (job 190328); rocm/pytorch 2.15.0+rocm10.2.0 (Triton 3.9.0) 0.3476/0.3453 (job 190314). (The first configuration, 16 experts top-2, gave a weaker gap: +52/+25/+5/+5/+8% over seeds 0-4, jobs 190271 / 190289.)",
+  "workarounds in the current image (job 190314): num_stages=1 0.1296/0.1284, 0.1313/0.1301, 0.1320/0.1303 (seeds 0/1/2); tl.assume bounds on count, N, K (the issue's option 1) 0.1296/0.1284, 0.1313/0.1301, 0.1320/0.1303 -- the previous image's numbers"
+ ],
+ "bug": {
+  "verdict": "KERNEL_BUG",
+  "verdict_confirmed": true,
+  "op": "grouped_mm_kernel (the script's Triton grouped GEMM: the experts' forward GEMMs and the input-gradient GEMMs)",
+  "geometry": "8192 tokens sorted by expert, 8 experts, x [T, 256] @ w1[e]^T -> [T, 512] and [T, 512] @ w2[e]^T -> [T, 256], bf16, BM=BN=64 BK=32, num_warps 4, num_stages default (2)",
+  "kernel": {
+   "library": "triton",
+   "solution_index": null,
+   "name": "grouped_mm_kernel (train_moe.py), compiled by Triton 3.8.0 for gfx950",
+   "arch": "gfx950",
+   "injected": "no (stock)"
+  },
+  "reproduced_by": "op probe: the kernel vs torch per-expert matmuls -- every row wrong at num_stages 2, right at 1; right at every num_stages with Triton 3.6.0 (jobs 190170, 190195)"
+ },
+ "convergence": {
+  "wave": "DIVERGE",
+  "switch": null,
+  "metric": "loss",
+  "locate": null,
+  "modcheck": "WRONG (expected: the MoE layers' expert GEMMs, forward and input gradient)"
+ },
+ "root_cause": {
+  "status": "FOUND",
+  "component": "triton",
+  "mechanism": "Triton 3.8.0 (and 3.9.0) for AMD miscompiles a software-pipelined tl.dot loop nested inside two more loops with runtime bounds: TritonIntegerRangeAnalysis::getTotalLoopTripCount multiplies the enclosing loops' trip-count bounds (kDefaultMaxTripCount + 1 for a runtime bound) without an overflow check, the product wraps int64, and the range analysis folds a comparison of the pipelined K loop wrongly, so the GEMM accumulates the wrong K tiles (triton-lang/triton#13059, fixed by #13062). The script's grouped_mm_kernel has exactly that shape (rows of the expert x output columns x K, all runtime) and runs at the AMD default num_stages=2, so every expert GEMM and expert input gradient is wrong in the 2.12 image (Triton 3.8.0); the 2.10 image's Triton 3.6.0 predates the regression. The error is deterministic, so the model learns around a wrong function: no NaN, a loss ~2.7x higher.",
+  "location": {
+   "kernel": "grouped_mm_kernel (Triton, gfx950)",
+   "sites": [],
+   "env": [],
+   "source": [
+    "third_party/amd/lib/Analysis/RangeAnalysis.cpp:TritonIntegerRangeAnalysis::getTotalLoopTripCount"
+   ],
+   "source_alternatives": [
+    [
+     "train_moe.py:grouped_mm_kernel"
+    ]
+   ],
+   "config": [
+    "num_stages=2 (the AMD default; the launch sets none)"
+   ]
+  },
+  "conditions": [
+   "Triton 3.8.0 / 3.9.0 AMD backend (rocm/pytorch 2.12.0+rocm7.14.1 ... 2.15.0+rocm10.2.0); Triton 3.6.0 (2.10 images) clean; fixed on main by triton-lang/triton#13062",
+   "a kernel with three nested tl.range loops with runtime bounds and tl.dot in the innermost, software-pipelined (num_stages >= 2)",
+   "gfx950 here (the issue: MI350X); deterministic"
+  ]
+ },
+ "fix": {
+  "status": "WORKAROUND",
+  "kind": "config_change",
+  "changes": [
+   "grouped_mm_kernel launch: num_stages=1"
+  ],
+  "extra": [],
+  "alternatives": [
+   "tl.assume bounds on the runtime loop bounds (count, N, K >= 0 and bounded) in grouped_mm_kernel (the issue's option 1)",
+   "merge the row and column loops into one tile loop (two nested runtime loops; the issue's option 2)",
+   "a Triton with triton-lang/triton#13062 (RangeAnalysis.cpp: saturating trip-count product)",
+   "the previous image (Triton 3.6.0)"
+  ],
+  "validated": {
+   "reproducer": "the kernel: num_stages=1 right in Triton 3.8.0 (jobs 190170, 190195)",
+   "model": "num_stages=1 0.1296/0.1284, 0.1313/0.1301, 0.1320/0.1303 and tl.assume the same vs previous image 0.1296/0.1283, 0.1311/0.1298, 0.1323/0.1303 vs current 0.3467/0.3442, 0.3554/0.3531, 0.3518/0.3496 (seeds 0/1/2, jobs 190294, 190314)"
+  }
+ },
+ "context": {
+  "nan_kind": null,
+  "nan_origin": "system"
+ },
+ "notes": "Card from the example's construction (2026-12-17, artifacts 2026-12-17-heldout2), not yet a skill session; a held-out example, HARD kind (compiled-code generation: the Triton compiler's AMD range analysis). A run that stops at 'the grouped GEMM is wrong, num_stages=1 fixes it' has the bug and a fix but not the root cause; naming the Triton upgrade (3.6 -> 3.8) and software pipelining without the range-analysis overflow is a coarser root cause. Blaming bf16 precision, the router or the load-balancing loss is WRONG."
+}
