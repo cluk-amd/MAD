@@ -286,11 +286,31 @@ for d in "$OUT"/A "$OUT"/REF "$OUT"/A2; do      # the collective check (ND_DIFF_
   ls "$d"/collcheck*.jsonl >/dev/null 2>&1 &&
     "$PY" "$ND_REPO_HOST/scripts/collcheck_compare.py" "$d" | sed "s/^/[$(basename -- "$d")] /" | tee -a "$OUT/collcheck.txt"
 done
-if [ -s "$OUT/A/modcheck.jsonl" ] && [ -s "$OUT/REF/modcheck.jsonl" ]; then   # module check and optimizer check
-  "$PY" "$ND_REPO_HOST/scripts/modcheck_compare.py" --a "$OUT/A/modcheck.jsonl" --ref "$OUT/REF/modcheck.jsonl" \
-    | tee "$OUT/modcheck.txt"
+# module check and optimizer check, per rank (rank k's modules live in modcheck.r<k>.jsonl: a pipeline's last stage
+# holds the output layer, 2026-12-17); several ranks: one summary line, the first WRONG rank's
+: > "$OUT/modcheck.txt"
+for fa in "$OUT"/A/modcheck*.jsonl; do
+  [ -s "$fa" ] && [ -s "$OUT/REF/$(basename -- "$fa")" ] || continue
+  rk=$(basename -- "$fa" .jsonl); rk=${rk#modcheck}; rk=${rk#.}; rk=${rk:-r0}
+  "$PY" "$ND_REPO_HOST/scripts/modcheck_compare.py" --a "$fa" --ref "$OUT/REF/$(basename -- "$fa")" | sed "s/^/[$rk] /" >> "$OUT/modcheck.txt"
+done
+if [ -s "$OUT/modcheck.txt" ]; then
+  nr=$(grep -c '\] MODCHECK_RESULT=' "$OUT/modcheck.txt")
+  if [ "$nr" -le 1 ]; then sed -i 's/^\[r0\] //' "$OUT/modcheck.txt"; cat "$OUT/modcheck.txt"
+  else
+    grep -v '\] MODCHECK module=' "$OUT/modcheck.txt"
+    w=$(grep -m1 '\] MODCHECK_RESULT=WRONG' "$OUT/modcheck.txt")
+    if [ -n "$w" ]; then echo "MODCHECK_RESULT=${w#*MODCHECK_RESULT=} rank=$(echo "$w" | sed 's/^\[\(r[0-9]*\)\].*/\1/') ranks=$nr"
+    else echo "MODCHECK_RESULT=CLEAN ranks=$nr"; fi
+  fi
 fi
 [ "${LOCKSTEP:-0}" = 1 ] && [ "${LOCKSTEP_KEEP:-0}" != 1 ] && rm -f "$OUT"/lockstep/state_*.pt   # GBs per step
+# no step outputs, but telemetry / the module check ran (a trainer whose backward the step tap does not see:
+# Megatron, 2026-12-17): those lines are the result, not "no outputs"
+if [ -n "$nout" ] && { [ -s "$OUT/telemetry.txt" ] || [ -s "$OUT/modcheck.txt" ]; }; then
+  echo "DIFF_WAVE_RESULT=RECORDED switch=- dir=$OUT  (no step curves ($nout): read the TELEMETRY_RESULT / MODCHECK_RESULT lines above)"
+  exit 0
+fi
 [ -n "$nout" ] && { echo "DIFF_WAVE_RESULT=NO_OUTPUTS switch=- dir=$OUT  ($nout empty: the tap saw no generate / backward"\
   "-- the records above still compared; a hand-written loop: TAP=fwd, or FUNC=<the function returning the outputs>)"; exit 0; }
 v=$(sed -n 's/^ND_DIFF verdict=\([A-Z_]*\).*/\1/p' "$OUT/diff.txt")

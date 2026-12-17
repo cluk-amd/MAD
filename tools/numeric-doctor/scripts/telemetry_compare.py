@@ -77,6 +77,12 @@ LOCKSTEP_GLOBAL_FLOOR = {"act": 0.013, "grad": 0.075, "param": 4e-5}
 # a one-run spike (INTERMITTENT): the odd run >= JUMP x the agreeing pair's rel, and at least SPIKE_MIN (2026-12-17,
 # a fault firing in one run: a weight gradient 0.833 off vs A / REF agreeing at 0.0046 -- x183; A and A2 bit-identical
 # before; a deterministic run's A vs A2 is 0, a nondeterministic one's moves all three pairs alike)
+# the norm test: |l2_A - l2_REF| / max against the same of A vs A2. A racy fault scrambles a tensor's direction
+# run to run (A vs A2's projections as far apart as A vs REF's) but not its size (2026-12-17, several ranks: one
+# weight's gradient 2.5x REF's norm on every step, A vs A2 within 1.05x -- the projection test said NONE_ABOVE)
+XN = 3.0
+NORM_FLOOR = {"act": 0.1, "grad": 0.2, "param": 2e-3}
+LOCKSTEP_NORM_FLOOR = {"act": 0.05, "grad": 0.1, "param": 5e-4}
 JUMP = 20.0
 SPIKE_MIN = {"act": 0.02, "grad": 0.05, "param": 1e-3}
 IMPL_KEYS = ("foreach", "fused", "capturable", "differentiable")
@@ -260,8 +266,15 @@ def peer(name):
     return PEER.sub(r"\1#.", "." + name + ".")
 
 
-def compare(a, a2, r, floor=None, x=X, m=M, pm=P, persist=PERSIST, h=H, gfloor=None):
+def nrel(x, y):
+    """Relative difference of the two full tensors' L2 norms (every element: no subsample)."""
+    return abs(x[0] - y[0]) / max(abs(x[0]), abs(y[0]), 1e-30) if all(math.isfinite(v) for v in (x[0], y[0])) else float("inf")
+
+
+def compare(a, a2, r, floor=None, x=X, m=M, pm=P, persist=PERSIST, h=H, gfloor=None, nfloor=None):
     floor = dict(FLOOR, **(floor or {}))
+    nfloor = dict(NORM_FLOOR, **(nfloor or {}))
+    nhist = {}
     gfloor = dict(GLOBAL_FLOOR, **(gfloor or {}))
     hist = {}                                   # (kind, name) -> its earlier rel(A, REF)
     evs = events(a, r) if a2 is None else events(a, a2, r)
@@ -274,6 +287,13 @@ def compare(a, a2, r, floor=None, x=X, m=M, pm=P, persist=PERSIST, h=H, gfloor=N
         aa = {n: rel(a[e][n], a2[e][n]) for n in ar} if a2 is not None else {}
         a2r = {n: rel(a2[e][n], r[e][n]) for n in ar} if a2 is not None else {}
         med = _median([v for v in ar.values() if math.isfinite(v)])
+        # a kind of < 4 tensors (a pipeline rank's last stage: one weight) has no median to stand out from -- its
+        # own value is the median: that term would hide it
+        small = len(ar) < 4
+        nar = {n: nrel(a[e][n], r[e][n]) for n in ar}
+        naa = {n: nrel(a[e][n], a2[e][n]) for n in ar} if a2 is not None else {}
+        na2r = {n: nrel(a2[e][n], r[e][n]) for n in ar} if a2 is not None else {}
+        nmed = _median([v for v in nar.values() if math.isfinite(v)])
         groups = {}
         for n, v in ar.items():
             groups.setdefault(peer(n), []).append(v)
@@ -286,9 +306,24 @@ def compare(a, a2, r, floor=None, x=X, m=M, pm=P, persist=PERSIST, h=H, gfloor=N
             past = hist.setdefault((kind, n), [])
             own = h * _median(past) if len(past) >= 3 else 0.0
             past.append(v)
-            thr = max(floor.get(kind, 0.0), x * (aa.get(n) or 0.0), mm * med, pm * pmed[peer(n)], own)
+            thr = max(floor.get(kind, 0.0), x * (aa.get(n) or 0.0), 0.0 if small else mm * med, pm * pmed[peer(n)], own)
             if v > thr and (a2 is None or (a2r.get(n) or 0.0) > thr):
                 flagged[n] = (v / thr if thr > 0 else float("inf"), v, thr)
+                continue
+            npast = nhist.setdefault((kind, n), [])
+            nown = h * _median(npast) if len(npast) >= 3 else 0.0
+            nv = nar[n]
+            npast.append(nv)
+            # only where the run-to-run noise set the projection threshold (A vs A2 apart: a racy run) -- a
+            # deterministic pair keeps the projection test alone (2026-12-17: the norm test everywhere flagged
+            # norm-weight gradients in clean pairs and turned a data fault's GLOBAL into one module)
+            if a2 is None or x * (aa.get(n) or 0.0) < max(floor.get(kind, 0.0), 0.0 if small else mm * med,
+                                                         pm * pmed[peer(n)], own):
+                continue
+            npeer = _median([nar[q] for q in ar if peer(q) == peer(n)]) if len(groups[peer(n)]) >= 4 else 0.0
+            nthr = max(nfloor.get(kind, 0.0), XN * (naa.get(n) or 0.0), 0.0 if small else mm * nmed, pm * npeer, nown)
+            if nv > nthr and (na2r.get(n) or 0.0) > nthr:
+                flagged[n] = (nv / nthr if nthr > 0 else float("inf"), nv, nthr)
         noise = _median([v for v in aa.values() if v is not None]) if aa else 0.0
         kthr = max(gfloor.get(kind, 0.0), x * noise)
         # a whole peer group far above the rest: the same op in every layer -- a kernel wrong for one shape, which
@@ -445,7 +480,8 @@ def main(argv=None):
     if args.same_kernels:
         fl, gfl = dict(SAME_KERNEL_FLOOR), dict(SAME_KERNEL_FLOOR)
     fl.update({k: float(v) for k, _, v in (s.partition("=") for s in args.floor)})
-    res = compare(a, a2, r, fl, args.x, args.m, args.p, args.persist, gfloor=gfl)
+    nfl = dict(LOCKSTEP_NORM_FLOOR) if args.lockstep else {}
+    res = compare(a, a2, r, fl, args.x, args.m, args.p, args.persist, gfloor=gfl, nfloor=nfl)
     spikes = intermittent(a, a2, r) if a2 is not None else []
     for (t, k), run, n, v, ag in spikes[:args.top]:
         print("TELEMETRY_SPIKE run=%s step=%d phase=%s kind=%s tensor=%s rel=%.3g agree=%.3g" % (run, t, PHASE[k], k, n, v, ag))
