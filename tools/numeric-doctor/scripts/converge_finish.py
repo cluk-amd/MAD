@@ -82,7 +82,7 @@ def main(argv=None):
     a.source, a.change, a.alt = [spell(x) for x in a.source], [spell(x) for x in a.change], [spell(x) for x in a.alt]
     if a.fix_kind != "source_patch" and a.change and all(re.match(r"[\w.-]+\.py:[\w.]+$", c) for c in a.change):
         # the change is an edit of the code: a source patch, whatever the flag that also avoids it (2026-12-17: a
-        # run called `finetune_fsdp.py:scale_tied_grad` a config_change)
+        # run called an edit of its training script's function a config_change)
         print("  fix kind: %s -> source_patch (the change is file.py:function)" % a.fix_kind)
         a.fix_kind = "source_patch"
     art = os.path.abspath(a.art)
