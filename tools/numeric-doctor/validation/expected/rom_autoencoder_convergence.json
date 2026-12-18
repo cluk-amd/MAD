@@ -54,12 +54,21 @@
    "source_alternatives": [
     [
      "tensilelite PersistentLoop.closePersistentLoop (therock-7.14.1)"
+    ],
+    [
+     "PersistentLoop.py:PersistentLoopOn.closePersistentLoop"
     ]
    ],
    "config": [],
    "kernel_alternatives": [
     [
      "hipblaslt solution 11905"
+    ],
+    [
+     "hipblaslt solution 18929"
+    ],
+    [
+     "hipblaslt solution 13833"
     ]
    ]
   },

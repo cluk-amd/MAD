@@ -59,3 +59,6 @@ judged with the bug (a run naming another switch compares DIFFERENT) and the res
 open upstream bug in a closed library kernel that fires only under concurrent GPU work; the card's evidence is the
 example's own investigation and tool-level validation. Several kernels and several layers of the same fault are
 accepted (`kernel_alternatives`, `source_alternatives`), and the shippable workarounds are `fix.alternatives`.
+A run's kernel that matches one of `root_cause.location.kernel_alternatives` compares REFINED (bug and location);
+its op and geometry are then notes -- the call through which the run met that kernel. A `convergence.switch`
+that is not a catalogue switch (`scripts/configs.py`) is the run's own seeds-wave arm: a note, not a verdict.
