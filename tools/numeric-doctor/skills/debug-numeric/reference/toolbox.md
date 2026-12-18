@@ -32,7 +32,8 @@ Evidence rules: a gap or a fix is real only by a comparison that settles it -- o
 beyond run-to-run noise, seeds (the seeds wave) when it is not. If the fault may be random (results differ with
 the same seed), check same-seed determinism before trusting any single run. Stay within the compute budget.
 Ledger decisions in one line each: `python3 scripts/ledger.py <ARTIFACT_DIR>/ledger.md note <step> "<what it
-means>"` (a `--step` job ledgers its own result line).
+means>"` (a `--step` job ledgers its own result line) -- only decisions: no step start / done lines, no per-step
+verdicts, no restating what a job's result line already says. Edit a file only to make a test or a fix.
 
 ## Running things (always available)
 
@@ -62,6 +63,7 @@ means>"` (a `--step` job ledgers its own result line).
 | the wrong solution / kernel is known and the question is *which instruction* (a race: a missing wait / barrier) | **patch sweep** (inside `kernel_deepen.sh`; growth mutators incl. `back_jump`) | the one site whose wait / barrier makes the kernel CLEAN -- the exact cause | +5-10 min |
 | a compiled / Triton kernel is wrong and a configuration (a variable, a kernel option) makes it right | **kernel diff** (`kernel_diff.py <capsule> --a '' --b '<fixing env>' [--dynamic]`) | the instruction class only the bad build emits (`lead=`; `spread>0.2` = weak lead) | 1 min |
 | a line of the run's own code may be the cause | **source scan** (`source_suspects.py <run script>`) | the lines that change numbers outside libraries, with their guards | seconds |
+| a setting or line of the run's own code is the suspect and a script argument / variable switches it | **the short finish**: one seeds wave with that arm (`ARGS_ARMS` / `ENV_ARMS`), then `converge_finish.py` (*Finishing*) | the gap closes with the switch; report, card and fix in one call | 5-15 min |
 | no hypothesis survives your direct tests | **the survey**: wide probe (`PROBE='.' PROBE_OPS=..`) + catalogue / Locate waves (`step2-converge.md`) | which module / switch family / first tensor leaves REF | 15-30 min |
 
 Commands and outputs in detail, when you use the tool: the module probe and seeds wave -- the header of
