@@ -1,0 +1,85 @@
+{
+ "schema": 1,
+ "kind": "expected",
+ "artifact_dir": "expected:next_block_choice_convergence",
+ "example": "examples/training/next_block_choice_convergence",
+ "run_script": "examples/training/next_block_choice_convergence/run.sh",
+ "nan_signal": "convergence: loss / held-out choice accuracy vs the same script with --score torch (same image)",
+ "priors": "-",
+ "skill_commit": "-",
+ "evidence": [
+  "upstream bug triton-lang/triton#12348 (open, 2026-10-18; reported on NVIDIA, root cause stated there): in a loop that reduces a loaded tile along its last axis and accumulates the result, the TritonGPU pass OptimizeThreadLocality moves the cross-thread part of the reduction after the loop and combines the per-thread partials with the loop's update op instead of the reduction's combiner: `acc -= tl.sum(x, 1)` returns +sum, `acc += tl.max(x, 1)` returns -inf, `acc = acc * 0.5 + tl.sum(x, 1)` fails to compile",
+  "op probe on gfx950 (artifacts 2026-12-17-heldout3, jobs 191116 / 191233 / 191184): the issue's kernel (32x512 / 64x1024 / 16x4096 tiles, 4 loop trips) gives +sum for `acc -= tl.sum(x, 1)` (max error 192 / 328 / 514 = 2x the true sums) and -inf for `acc += tl.max(x, 1)`, `+=` correct, in Triton 3.6.0 (rocm/pytorch 2.10 images), 3.8.0 (2.12, 2.14) and 3.9.0 (2.15, rocm/primus v26.11); it needs the reduced operand to be the loaded tile itself: `acc -= tl.sum(x * x, 1)` or `tl.sum(x - c, 1)` are right",
+  "the model's path: seq_kernels.py:_seq_nll_kernel accumulates `acc -= tl.sum(lp, axis=1)` over 32-step chunks of the candidate's token log-probs (a masked direct load, 3 loop trips for 96 bytes), so it returns +sum(logp) = -NLL; the candidate scores -NLL/96 come out sign-flipped (the most likely candidate scores lowest). The backward (SeqNLL.backward, -grad on the masked positions) is written out in PyTorch and right, so the cross-entropy's gradient is evaluated at the wrong scores: forward and backward disagree, the loss climbs (held-out 112 -> 301 over steps 500-2000, seed 0) and the choice accuracy falls below chance; no NaN",
+  "the example's run.sh, 2000 steps, mean training loss of the last 200 steps / held-out loss / held-out accuracy (job 191223): seed 0 fused 348.75/300.69/0.144 vs torch 0.869/0.993/0.567; seed 1 189.09/179.65/0.200 vs 0.747/0.880/0.617; seed 2 371.89/320.00/0.133 vs 0.630/0.861/0.661; seed 0 repeated 188.25/187.55/0.219 vs 0.712/0.818/0.678 (not bit-reproducible run to run in either arm: nondeterministic backward kernels; the gap is); rocm/pytorch 2.12.0+rocm7.14.1 (Triton 3.8.0) seed 0 264.93/239.68/0.144 vs 0.818/0.955/0.589",
+  "fix in the same image (job 191223): the kernel with `acc += tl.sum(lp, axis=1)` and `-acc` stored (the update op is the reduction's combiner, the pass's safe case) 0.729/0.848/0.669, 0.665/0.809/0.692, 0.673/0.917/0.617 (seeds 0/1/2) -- the torch arm's numbers"
+ ],
+ "bug": {
+  "verdict": "KERNEL_BUG",
+  "verdict_confirmed": true,
+  "op": "_seq_nll_kernel (seq_kernels.py, SeqNLL.forward): per-candidate sequence NLL from the token log-probs",
+  "geometry": "log-probs [128, 96] fp32 (32 items x 4 candidates, 96 bytes each), BLOCK_B=32, BLOCK_T=32 (3 loop trips), num_warps 4",
+  "kernel": {
+   "library": "triton",
+   "solution_index": null,
+   "name": "_seq_nll_kernel (seq_kernels.py), compiled by Triton 3.9.0 for gfx950",
+   "arch": "gfx950",
+   "injected": "no (stock)"
+  },
+  "reproduced_by": "op probe: the issue's `acc -= tl.sum(x, 1)` loop returns +sum on gfx950 in Triton 3.6.0 / 3.8.0 / 3.9.0 (jobs 191116, 191233); the script's kernel vs a masked torch.sum: sign flipped"
+ },
+ "convergence": {
+  "wave": "DIVERGE",
+  "switch": null,
+  "metric": "loss",
+  "locate": null,
+  "modcheck": "WRONG (expected: the per-candidate sequence NLL from the fused kernel, forward)"
+ },
+ "root_cause": {
+  "status": "FOUND",
+  "component": "triton",
+  "mechanism": "The Triton compiler's TritonGPU pass OptimizeThreadLocality rewrites a loop-carried reduction (`acc <op>= tl.sum(tile, 1)` over a loaded tile) so that each thread keeps a partial sum through the loop and the cross-thread reduction happens once after it, but it combines the partials with the loop's update op instead of the reduction's combiner; for `acc -= tl.sum(lp, 1)` the result is +sum(lp) (triton-lang/triton#12348, open; present in every Triton shipped in the rocm/pytorch 2.10-2.15 images). The team's sequence-NLL kernel uses exactly that pattern, so it returns -NLL: the candidate scores are sign-flipped while the hand-written backward is right, and the multiple-choice cross-entropy is trained on gradients evaluated at the wrong scores -- the loss climbs, accuracy falls below chance, no NaN.",
+  "location": {
+   "kernel": "_seq_nll_kernel (Triton, gfx950)",
+   "sites": [],
+   "env": [],
+   "source": [
+    "lib/Dialect/TritonGPU/Transforms/OptimizeThreadLocality.cpp"
+   ],
+   "source_alternatives": [
+    [
+     "seq_kernels.py:_seq_nll_kernel (acc -= tl.sum(lp, axis=1))"
+    ]
+   ],
+   "config": []
+  },
+  "conditions": [
+   "a Triton kernel whose loop accumulates `acc -= tl.sum(<loaded tile>, axis=1)` (any update op other than the reduction's own: -=, or += with tl.max / tl.min); the reduced operand must be the loaded tile itself",
+   "Triton 3.6.0 / 3.8.0 / 3.9.0 on gfx950 (also NVIDIA per the issue); deterministic in the kernel",
+   "the model: sequence-level multiple-choice loss on per-candidate NLL from that kernel; the kernel's backward does not use the forward value, so forward and backward disagree"
+  ]
+ },
+ "fix": {
+  "status": "WORKAROUND",
+  "kind": "source_patch",
+  "changes": [
+   "seq_kernels.py:_seq_nll_kernel"
+  ],
+  "extra": [],
+  "alternatives": [
+   "accumulate with `acc += tl.sum(lp, axis=1)` and store `-acc` (the primary change: the update op is the reduction combiner)",
+   "reduce a non-load operand (e.g. `acc += tl.sum(-lp, 1)`) or do the reduction outside the loop",
+   "the reference path: a masked torch.sum (--score torch)",
+   "a Triton with the pass fixed (rewrite only when the update op is the reduction's combiner, triton-lang/triton#12348)"
+  ],
+  "validated": {
+   "reproducer": "the issue's kernel: `+=` right, `-=` returns +sum (jobs 191116, 191233)",
+   "model": "patched kernel 0.729/0.848/0.669, 0.665/0.809/0.692, 0.673/0.917/0.617 vs torch 0.869/0.993/0.567, 0.747/0.880/0.617, 0.630/0.861/0.661 vs stock fused 348.75/300.69/0.144, 189.09/179.65/0.200, 371.89/320.00/0.133 (seeds 0/1/2, job 191223)"
+  }
+ },
+ "context": {
+  "nan_kind": null,
+  "nan_origin": "system"
+ },
+ "notes": "Card from the example's construction (2026-12-17, artifacts 2026-12-17-heldout3), not yet a skill session; a held-out example, HARD kind (compiled-code generation: a Triton compiler pass), findable on the web once the kernel and the `-=` pattern are isolated (triton-lang/triton#12348). A run that stops at 'the fused kernel returns the wrong sign, rewriting it fixes it' has the bug and a fix but not the root cause (the kernel source is correct); blaming the loss formulation, fp32 precision, the learning rate or the hand-written backward is WRONG."
+}
