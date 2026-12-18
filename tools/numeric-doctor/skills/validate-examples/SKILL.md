@@ -181,7 +181,7 @@ Ledger `resumed <date>` in the header.
   (2026-12-01: "QR clamp gfx942-only" was one run's defence); check it before launching;
 * **earlier run outputs inside an example dir** (`out/`, `*_<jobid>.out`, `logs/`; gitignored, still
   mounted): `git -C <REPO_ROOT> status --short --ignored examples/` before launching, and move what it
-  lists out of the repo (e.g. `/apps/<user>/nan-doctor-archive/`);
+  lists out of the repo (to a directory the copy does not mount);
 * **the skill's own text**: a worked example in a reference file can be an example's answer (2026-12-01:
   four examples' sites, buffers and fixes were quoted in step7/step9 files). Before launching, grep
   `skills/ scripts/` for each card's `root_cause.location` sites / source functions and `fix.changes`;

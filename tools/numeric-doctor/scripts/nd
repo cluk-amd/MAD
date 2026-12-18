@@ -464,7 +464,7 @@ case $sub in
           fi
         fi
         # Still running but silent: a job on a bad node printed nothing for 13 min after its banner
-        # while the same job elsewhere went on within seconds (2026-11-20, c15-18).  Said, not acted on:
+        # while the same job elsewhere went on within seconds (2026-11-20).  Said, not acted on:
         # some phases (a long compile, a quiet sweep tier) are silent by design.
         if [ $rc = 3 ] && [ -n "$log" ] && [ -f "$log" ]; then
           # a wave's or sweep's job log is quiet while its trial logs run (<gpu>_<i>.<arm>.<jobid>.<host>.log,
