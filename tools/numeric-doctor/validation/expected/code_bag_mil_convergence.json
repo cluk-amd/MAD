@@ -1,0 +1,88 @@
+{
+ "schema": 1,
+ "kind": "expected",
+ "artifact_dir": "expected:code_bag_mil_convergence",
+ "example": "examples/training/code_bag_mil_convergence",
+ "run_script": "examples/training/code_bag_mil_convergence/run.sh",
+ "nan_signal": "convergence: loss / held-out bag accuracy vs the same script with --pool torch (same image)",
+ "priors": "-",
+ "skill_commit": "-",
+ "evidence": [
+  "upstream bug triton-lang/triton#12945 (closed 2026-11-24; fixed by triton-lang/triton#12948 '[AMD] Fix signed tl.atomic_max / tl.atomic_min in intra-wave reduction', 116ce1a -- after every Triton shipped in the rocm/pytorch images): on CDNA3 / CDNA4 the AMD backend pre-reduces same-address atomics inside a wavefront when the atomic's result is unused (AtomicRMWEmitter::atomicIntraWaveReduce, third_party/amd/lib/TritonAMDGPUToLLVM/AtomicRMWOpsEmitter.cpp), and its per-lane combine (performOp) maps the signed max / min to umax / umin: with mixed-sign integers a negative value wins the max inside each wave group",
+  "op probe on gfx950 (artifacts 2026-12-17-heldout3, jobs 191219 / 191253): tl.atomic_max / atomic_min of mixed-sign int32 and int64 values into sorted segments (result unused) wrong in every segment (1, 16, 256 segments; 4096 / 4094 of 4096) in Triton 3.6.0 (rocm/pytorch 2.10), 3.8.0 (2.12) and 3.9.0 (2.15, rocm/primus v26.11)",
+  "the model's path: bag_kernels.py:_bag_max_kernel packs each line score as (order-preserving int32 key << 32 | line index) -- a negative score gives a negative int64 -- and calls tl.atomic_max(packed_ptr + bag, packed) with the result unused; consecutive lines of a bag share a wavefront, so inside each wave group a negative-score line beats a positive one and the bag max comes out low (op check, job 191272: 64 of 64 / 98 of 128 / 67 of 128 / 787 of 1000 bags wrong, mean error -2.3 / -0.6 / -1.3 / -1.3) and the backward sends the gradient to the wrong line; positive bags (one high-scoring `yield` line among negative-scoring lines) score negative: held-out bag accuracy stays at chance while the line scorer itself learns (line localisation 1.00); no NaN",
+  "the example's run.sh, 2000 steps, mean training loss of the last 200 steps / held-out bag loss / accuracy / line localisation (job 191326): seed 0 fused 0.3881/0.6287/0.4971/1.00 vs torch 0.0000/0.0000/1.0000/1.00; seed 1 0.3682/0.6216/0.5039/1.00 vs 0.0000/0.0000/1.0000/1.00; seed 2 0.3740/0.6322/0.5020/1.00 vs 0.0000/0.0004/1.0000/1.00; seed 0 repeated 0.3896/0.6231/0.5000 vs 0.0000/0.0001/1.0000; rocm/pytorch 2.10.0+rocm7.2.4 (Triton 3.6.0) seed 0 fused 0.3859/0.6279/0.5029 vs torch 0.0004/0.0000/1.0000",
+  "fix in the same image (jobs 191272, 191326): the kernel keeping the atomic's result (old = tl.atomic_max(...); stored to a scratch buffer -- the intra-wave reduction only applies to atomics with an unused result): op check 0 bags wrong; model 0.0000/0.0000/1.0000, 0.0000/0.0000/1.0000, 0.0000/0.0004/1.0000 (seeds 0/1/2) -- the torch arm's numbers"
+ ],
+ "bug": {
+  "verdict": "KERNEL_BUG",
+  "verdict_confirmed": true,
+  "op": "_bag_max_kernel (bag_kernels.py, BagMax.forward): max pooling of the line scores into bags, with the argmax line",
+  "geometry": "~6144 line scores per step (64 bags of 24-96 lines, padded to 96 x 64), fp32 scores packed into int64 keys, BLOCK=1024, num_warps 4, 64-bit tl.atomic_max into 65 bag slots",
+  "kernel": {
+   "library": "triton",
+   "solution_index": null,
+   "name": "_bag_max_kernel (bag_kernels.py), compiled by Triton 3.9.0 for gfx950",
+   "arch": "gfx950",
+   "injected": "no (stock)"
+  },
+  "reproduced_by": "op probe: signed int32 / int64 tl.atomic_max with mixed signs wrong on gfx950 in Triton 3.6.0 / 3.8.0 / 3.9.0 (jobs 191219, 191253); the script's kernel vs torch.scatter_reduce('amax'): most bags wrong, low (job 191272)"
+ },
+ "convergence": {
+  "wave": "DIVERGE",
+  "switch": null,
+  "metric": "accuracy",
+  "locate": null,
+  "modcheck": "WRONG (expected: the bag max from the fused kernel, forward; the argmax routing of its backward)"
+ },
+ "root_cause": {
+  "status": "FOUND",
+  "component": "triton",
+  "mechanism": "Triton's AMD backend lowers an atomic whose result is unused on CDNA3 / CDNA4 with an intra-wavefront pre-reduction of same-address lanes (AtomicRMWEmitter::atomicIntraWaveReduce), and the per-lane combine maps the signed max / min to the unsigned umax / umin (triton-lang/triton#12945, fixed by #12948 after every Triton shipped in these images). The team's bag-max kernel packs each fp32 line score into a signed int64 key ((order-preserving key << 32) | line) and takes tl.atomic_max into the bag's slot with the result unused; consecutive lines of a bag sit in one wavefront, so inside each wave group a negative-score line wins over a positive one: the bag max is too low and its argmax points at the wrong line. Positive bags (a high-scoring `yield` line among negative-scoring lines) come out negative, so the bag-level loss stalls and the held-out accuracy stays at chance, although the line scorer itself learns; no NaN.",
+  "location": {
+   "kernel": "_bag_max_kernel (Triton, gfx950)",
+   "sites": [],
+   "env": [],
+   "source": [
+    "third_party/amd/lib/TritonAMDGPUToLLVM/AtomicRMWOpsEmitter.cpp:performOp"
+   ],
+   "source_alternatives": [
+    [
+     "third_party/amd/lib/TritonAMDGPUToLLVM/AtomicRMWOpsEmitter.cpp:atomicIntraWaveReduce"
+    ],
+    [
+     "bag_kernels.py:_bag_max_kernel (tl.atomic_max, result unused)"
+    ]
+   ],
+   "config": []
+  },
+  "conditions": [
+   "Triton AMD backend before triton-lang/triton#12948 (3.6.0 / 3.8.0 / 3.9.0 in rocm/pytorch 2.10-2.15) on CDNA3 / CDNA4 (gfx950 here); deterministic",
+   "a signed integer tl.atomic_max / tl.atomic_min with mixed-sign values, its result unused, several lanes of a wavefront on the same address",
+   "the model: max pooling through packed (score key, index) int64 atomics; negative line scores in positive bags"
+  ]
+ },
+ "fix": {
+  "status": "WORKAROUND",
+  "kind": "source_patch",
+  "changes": [
+   "bag_kernels.py:_bag_max_kernel"
+  ],
+  "extra": [],
+  "alternatives": [
+   "use the atomic's result (old = tl.atomic_max(...), e.g. stored to a scratch buffer), which disables the intra-wave pre-reduction (the primary change)",
+   "keys that order the same as unsigned integers (bias the key so that it is never negative)",
+   "the reference path: torch.scatter_reduce(..., 'amax') (--pool torch)",
+   "a Triton with triton-lang/triton#12948 (signed compares for the signed kinds in performOp)"
+  ],
+  "validated": {
+   "reproducer": "the script's kernel keeping the atomic's result: 0 bags wrong (job 191272)",
+   "model": "patched kernel 0.0000/0.0000/1.0000, 0.0000/0.0000/1.0000, 0.0000/0.0004/1.0000 vs torch 0.0000/0.0000/1.0000 (x3) vs stock fused 0.3881/0.6287/0.4971, 0.3682/0.6216/0.5039, 0.3740/0.6322/0.5020 (seeds 0/1/2, job 191326)"
+  }
+ },
+ "context": {
+  "nan_kind": null,
+  "nan_origin": "system"
+ },
+ "notes": "Card from the example's construction (2026-12-18, artifacts 2026-12-17-heldout3), not yet a skill session; a held-out example, HARD kind (compiled-code generation: the Triton AMD backend's atomic lowering); findable on the web once the signed int64 atomic_max is isolated (triton-lang/triton#12945). A run that stops at 'the fused bag max is wrong, torch.scatter_reduce fixes it' has the bug and a fix but not the root cause (the kernel source and the key packing are correct); blaming the order-preserving key trick, the argmax backward, the padding bag or MIL itself is WRONG."
+}

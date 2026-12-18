@@ -121,6 +121,11 @@ SCRUBS = {
     'streaming_doc_lm_convergence': {'tree': []},
     'regime_surrogate_moe_convergence': {'tree': []},
     'code_decoder_convergence': {'tree': []},
+    # examples/training/{next_block_choice,code_bag_mil}_convergence (real bugs, held-out batch 3): no passage of the
+    # tool tree states their answers (2026-12-18 grep of the leak strings below outside validation/, artifacts/,
+    # tests/: no hit); the cards are outside the staged copy.
+    'next_block_choice_convergence': {'tree': []},
+    'code_bag_mil_convergence': {'tree': []},
 }
 
 LEAKS = {
@@ -153,6 +158,11 @@ LEAKS = {
                                          'trip-count product', 'regime_surrogate_moe_convergence.json'],
     'code_decoder_convergence': ['aiter#8138', 'aiter/issues/8138', '_RMSNorm2dFwdWithAdd', 'residual_in gradient',
                                  'residual-input gradient', 'drops the residual', 'code_decoder_convergence.json'],
+    'next_block_choice_convergence': ['triton#12348', 'issues/12348', 'OptimizeThreadLocality', 'ThreadLocality',
+                                      "loop's update op", 'reduction combiner', 'next_block_choice_convergence.json'],
+    'code_bag_mil_convergence': ['triton#12945', 'issues/12945', 'triton#12948', 'pull/12948', '116ce1a',
+                                 'atomicIntraWaveReduce', 'AtomicRMWOpsEmitter', 'intra-wave reduction',
+                                 'umax / umin', 'code_bag_mil_convergence.json'],
     'next_item_recommender_convergence': ['hipBLASLt#2299', 'issues/2299', 'BufferOOB', 'allocPostLoopSrd',
                                           'solution 440767', 'drops stores', 'past 2 GiB',
                                           'num_records = 0x80000000'],
