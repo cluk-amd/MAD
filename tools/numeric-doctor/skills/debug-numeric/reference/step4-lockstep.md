@@ -126,7 +126,7 @@ validated twice -- the replay `CLEAN`, and a seeds wave of A with the fix `SAME`
 
 ## Validated (2026-12-16, MI350X)
 
-**A real bug** (ROCm/TransformerEngine#665, open; `examples/training/te_mxfp4_convergence`): the seeds wave
+**A real bug** (ROCm/TransformerEngine#665, open; an MXFP4 training example, not shipped): the seeds wave
 `DIVERGE switch=te_triton`; *Locate* `GLOBAL step=0 phase=fwd`; lockstep `MODCHECK_RESULT=WRONG layers.3.proj
 grad.weight ratio 32.5` (out 10x); the reproducer replays `WRONG` (rel 1.56) with the Triton cast-transpose and
 `CLEAN` (rel 0.158, plain fp4 error) without it.

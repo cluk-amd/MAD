@@ -52,43 +52,10 @@ level alone needs reading before it is called a regression: open the run's `fix/
 
 A card edit is always proposed to the user and never applied by a validation run.
 
-`te_mxfp4_convergence.json` (2026-12-16) is the first **convergence** card: no NaN, a run that converges worse
-than its bf16 counterpart. It carries a `convergence` block -- the seeds wave's verdict and switch
+`rom_autoencoder_convergence.json` (2026-12-16) is a **convergence** card: no NaN, a run that converges worse than
+the same script in the previous image. It carries a `convergence` block -- the seeds wave's verdict and switch
 (`step2-converge.md`), *Locate*'s result and the module check's (`step4-lockstep.md`) -- of which `switch` is
-judged with the bug (a run naming another switch compares DIFFERENT) and the rest are notes; `reproduced_by` is
-`modcheck` (the module reproducer). It was written from a tool-level validation -- every step run by hand as the
-step files say, not yet a skill session (its `evidence`); replace it from the first validation round. The upstream
-report (ROCm/TransformerEngine#665) names the wgrad operand only; the card's mechanism includes the forward,
-which the module check found wrong too (the recipe also sets the weights' row-wise shuffle the kernel ignores).
-
-`qwen_ft_convergence_a.json` .. `qwen_ft_convergence_g.json` (2026-12-16) are the planted convergence cases of
-`tests/converge` (Qwen2.5-0.5B-Instruct fine-tunes, one GPU or FSDP2 on 8) packaged as blind examples: the fault is
-part of the training script's ordinary code path, chosen by a default the README compares with the last release's
-setting. Their evidence is tool-level (the waves of `tests/converge`, each step run by hand, plus the example's own
-smoke run) -- replace it from the first skill session. The faults live in the example's script, so
-`root_cause.location.source` names the script's function and `component` is `model_code` / `model_config` / `data`;
-where a library looks guilty (hipBLASLt, a collective, foreach AdamW) the switch that removes the fault is a
-workaround (`fix.alternatives`, REFINED), and a run that stops at the library compares DIFFERENT on `root_cause`.
-`bug.verdict` and `convergence.switch` are left open where no kernel is wrong or the seeds wave names no switch.
-Blind staging: `tests/converge/blind_scrubs_additions.py` (entries for `scrubs.py`; or exclude `tests/converge/`).
-
-`packed_lm_convergence.json` (2026-12-17) is a real-bug convergence card (ROCm/triton#953), written when the example
-was built from the issue's repro and the example's own seeds -- not from a skill session: its `convergence` block
-names only the expected wave verdict and metric; `switch`, `locate` and `modcheck` stay open until the first
-validation run. The trigger is the script's own `kernel_options` plus the dynamic-shape recompile its
-sequence-length warmup causes; the cause is the gfx950 Triton code generation, so `component` is `triton` and the
-config line is a `source_alternatives` entry. Blind staging: `tests/converge/blind_scrubs_additions.py`.
-
-`hyperspectral_landcover_convergence.json` (2026-12-17) is a held-out real-bug convergence card (pytorch/pytorch#199037,
-the ROCm layer_norm chunked launch whose 32-bit pointer advance wraps past 67,108,863 rows), written when the example was
-built (op probe, the example's run.sh over 3 seeds, the micro-batch and chunked-LayerNorm workarounds) -- not from a skill
-session: `convergence.switch` and `locate` stay open. The trigger is the workload's own size (every pixel of 6 scenes of
-4096^2 is a row); the reference is a newer image whose PyTorch has the fix, so a run that blames "the image" or another
-library compares DIFFERENT on `root_cause`. Blind staging: `tests/converge/blind_scrubs_additions.py`.
-
-`kg_link_prediction_convergence.json` (2026-12-17) is a held-out real-bug convergence card (pytorch/pytorch#199483, the
-ROCm sparse COO coalesce kernel that leaves the columns past the first 256 unwritten), written when the example was
-built (op probe over seven images, the example's run.sh over 3 seeds, the split-table and dense-gradient workarounds) --
-not from a skill session: `convergence.switch` and `locate` stay open. The trigger is the workload's own 512-wide sparse
-entity table coalesced by SparseAdam; the reference is the PyTorch 2.8 image (before the regression). Blind staging:
-`tests/converge/blind_scrubs_additions.py`.
+judged with the bug (a run naming another switch compares DIFFERENT) and the rest are notes. The fault is a real,
+open upstream bug in a closed library kernel that fires only under concurrent GPU work; the card's evidence is the
+example's own investigation and tool-level validation. Several kernels and several layers of the same fault are
+accepted (`kernel_alternatives`, `source_alternatives`), and the shippable workarounds are `fix.alternatives`.

@@ -33,7 +33,7 @@ Triton cast-transpose), `fa_bwd_asm` (Dao flash-attention's CK backend), `nccl_p
 `fp32` (autocast off: a precision question; weights stored in bf16 stay bf16). **A low-precision recipe
 (fp8 / MXFP4) converging worse than bf16:** keep the recipe in REF -- add `te_triton` (and the kernel switches),
 not `te_fp8` -- so the bisection asks which kernel of the recipe, not whether 4 bits cost accuracy; a separate
-`ONLY=te_fp8` wave answers that question if the kernels come back clean (2026-12-16, the te_mxfp4_convergence
+`ONLY=te_fp8` wave answers that question if the kernels come back clean (2026-12-16, an MXFP4
 example: native MXFP4 ended within 2% of bf16, the Triton cast-transpose path 22% above it).
 
 **The user's settings live in the environment, never in `CMD`**: a `VAR=value` in front of the command wins over
