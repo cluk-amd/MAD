@@ -145,10 +145,10 @@ python3 "$R/scripts/framework_check.py" <RUN_SCRIPT>  # PyTorch gate: only if <R
 
 In the same turn, read `<SKILL_DIR>/reference/step1-ask.md` whole in one `cat` (rule 9); env.md gets its own call, in step 1.
 **A convergence gap** (no NaN or spike; the run converges worse than a reference) on one node: `cat`
-`reference/converge-quick.md` instead -- it replaces step1-ask.md, env.md, step1-priors.md and step1-converge.md
-for that case, and says when to read them after all. Its module probe `WRONG` (a kernel computes wrong):
-`reference/kernel-lane.md` -- steps 6-9 as a deep job, a fix job and `kernel_finish.py`, instead of step7-rootcause.md,
-step7-recipe-sweep.md, step8-fix.md and step9-report.md.
+`reference/toolbox.md` instead -- what must be true at the end (the contract), the tools and the observed facts
+that make each one decisive, no fixed procedure. It replaces step1-ask.md, env.md, step1-priors.md and the step
+files for that case; `<ARTIFACT_DIR>` = `<REPO_ROOT>/artifacts/<RUN_TAG>`. Read `converge-quick.md`,
+`kernel-lane.md` or a step file only for the part toolbox.md points you to.
 
 `REPO_ROOT` is the first match, verbatim. **`NONE` or a `MISSING` line: stop and ask**
 -- never guess. `NONE` usually means this skill was installed on its own (the tools are

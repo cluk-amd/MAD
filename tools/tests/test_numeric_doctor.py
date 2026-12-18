@@ -969,9 +969,10 @@ class ExampleSetTest(unittest.TestCase):
     def examples() -> list:
         return sorted(p.parent.relative_to(ND / "examples").as_posix() for p in (ND / "examples").glob("*/*/run.sh"))
 
-    def test_the_public_examples_are_the_upstream_pair(self) -> None:
+    def test_the_public_examples_are_the_upstream_pair_and_one_convergence_case(self) -> None:
         self.assertEqual(self.examples(), ["inference/deepseek_mla_decode_wrong",
-                                           "training/qwen3_moe_gradient_nan_nohint"])
+                                           "training/qwen3_moe_gradient_nan_nohint",
+                                           "training/rom_autoencoder_convergence"])
 
     def test_every_example_has_one_expected_card_and_a_row_in_its_index(self) -> None:
         names = {e.split("/")[1]: e.split("/")[0] for e in self.examples()}

@@ -94,13 +94,16 @@ def main(argv=None):
     rr, cr = load(a.ref)
     keys = sorted(set(ra) & set(rr))
     base = dict(rr)
-    ma, mr = _med([ra[k] for k in keys]), _med([rr[k] for k in keys])
-    if keys and mr > 0 and ma / mr >= 100:
+    # the precision test reads module results only: optimizer updates are float32 in either arm, and a wrong
+    # optimizer touches every parameter -- a majority of the results, enough to move the medians
+    mods = [k for k in keys if not k[0].startswith("optim:")]
+    ma, mr = _med([ra[k] for k in mods]), _med([rr[k] for k in mods])
+    if mods and mr > 0 and ma / mr >= 100:
         # REF computes in a higher precision than A (the fp32 switch): every A result would be "WRONG" by its dtype
         # alone (2026-12-17: ratio ~1e4 on every bf16 module). A's own results are the yardstick
         print("MODCHECK_NOTE ref_precision=higher a_median=%.3g ref_median=%.3g: A judged against its own results' "
               "median (a result WRONG at > %g x it); keep REF in A's dtype for lockstep where you can" % (ma, mr, a.ratio))
-        base = {k: ma for k in keys}
+        base.update({k: ma for k in mods})
     worst = None
     for k in keys:
         rr[k] = base[k]

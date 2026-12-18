@@ -1,6 +1,7 @@
 #!/bin/bash
 # diff_wave.sh SEEDS=k without a GPU: a stub `nd` whose `run` writes a synthetic training curve to $ND_DIFF_OUT --
-# a 4% loss drift unless the arm turns TF32 off (a planted TF32 bug). The seeds wave must say DIVERGE and name
+# a 6% loss drift unless the arm turns TF32 off (a planted TF32 bug; at 4%, near the 3-seed wave's power limit, about
+# one test run in 20 named no switch). The seeds wave must say DIVERGE and name
 # the tf32 switch. Then (SCEN=race) the run-to-run noise only where TF32 is on -- the same-seed repeat must say
 # CONVERGE_NONDETERMINISTIC; and an image reference: REF recorded in one wave (RECORDED), read by A's (REF_FROM).
 #
@@ -20,7 +21,7 @@ while [ $# -gt 0 ]; do case $1 in --env) export "$2"; shift 2;; --) shift; break
 python3 - <<'PY'
 import os, json, math, random
 seed = int(os.environ.get("ND_SEED", "0"))
-bias = 0.0 if os.environ.get("ND_DIFF_TF32") == "0" or os.environ.get("GOODIMG") else 0.04
+bias = 0.0 if os.environ.get("ND_DIFF_TF32") == "0" or os.environ.get("GOODIMG") else 0.06
 data, own, w = random.Random(seed), random.Random(os.environ["ND_DIFF_OUT"]), 0.0
 if os.environ.get("SCEN") == "race" and bias == 0.0:
     own = random.Random(seed)          # deterministic: a repeat of the seed is bit-identical
