@@ -78,5 +78,7 @@ Commands and outputs in detail, when you use the tool: the module probe and seed
   <source_patch|config_change> --change <..>` (`converge-quick.md` *The short finish* for the arguments).
 * A kernel / library computes wrong: `python3 scripts/kernel_finish.py <ARTIFACT_DIR> --probe <probe dir> --fix
   <fix.json> --wave <fix wave dir> --mechanism '..'` (`kernel-lane.md`), or -- when you validated with your own
-  scripts -- write ROOT_CAUSE.md / report.md yourself and fill result.json from `result_card.py draft
-  <ARTIFACT_DIR>`, then `check`.
+  scripts -- write report.md yourself (root cause and evidence, fix and its A/B counts, how to run the reproducer;
+  no other write-ups: no ROOT_CAUSE.md, no READMEs) and fill result.json from `result_card.py draft
+  <ARTIFACT_DIR>`, then `check`. Field spellings: step9-report.md's *Result card* table only -- not
+  result_card.py's source.

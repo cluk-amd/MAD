@@ -77,7 +77,7 @@ re-submit with `--node <host>` (or another node that reproduced, `<LEDGER>`).
 round 1M; a CLEAN checked with `power.py <rate> --clean 0/<runs>`.
 
 * **Start (b) first**: tiered plan (every applicable mutator, weakest first), cost confirmed
-  (`step7-recipe-sweep.md`), tier 1 as a batch job (`$LG job`), wait per SKILL.md rule 9 (a long
+  (`step7-recipe-sweep.md`), tier 1 as a batch job (`$LG job`), wait per rules.md rule 9 (a long
   tier: one check near its end).
 * **Run (a) while (b)'s job queues and runs**, on separate jobs; never load a node (b) is sweeping
   (unrelated load comes off, `step7-recipe-sweep.md`).

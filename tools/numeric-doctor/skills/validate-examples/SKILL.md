@@ -165,7 +165,7 @@ card updates and defects to fix -- applying either is a separate request.
 Read `$X/validate_examples_ledger.md`. Per row: `DONE` -> keep. `RUNNING` -> open `artifacts/<RUN_TAG>/`:
 `report.md` with 0 TODO and `result.json` checking OK = it finished (judge it, step 4); else launch a new
 agent with the step-2 prompt plus `RESUME: the investigation artifacts/<RUN_TAG> exists -- read its
-ledger.md first (SKILL.md rule 4), continue from the last open step, never restart it`. `PENDING` -> launch.
+ledger.md first (debug-numeric reference/rules.md rule 4), continue from the last open step, never restart it`. `PENDING` -> launch.
 Ledger `resumed <date>` in the header.
 
 ## Blindness (say it in the outcome)
