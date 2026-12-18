@@ -16,7 +16,8 @@
   "tool-level validation 2026-12-16 (MI350X, artifacts 2026-12-16-conv-w4): seeds wave SEEDS=5 EXTRA=fp32 ARMS='A REF flip_fp32 flip_blas flip_tf32' -> CONVERGE_WAVE_RESULT=DIVERGE switch=fp32 (loss +47% at the end, gnorm growing); SEEDS=3 PAIRED=1 -> NOISE_TOO_HIGH; bad-image A vs good-image A by hand (curve_compare) -> DIVERGE metric=loss at=400 +22%; Locate (TELEMETRY=1 ARMS='A A2 REF' EXTRA=fp32, 50 steps) -> TELEMETRY_RESULT=NONE_ABOVE (the race fired in A2 at step 2, encoder.weight grad 70x off REF, which the two-sided rule discards; 188116); lockstep MODCHECK='(encoder|decoder)$' EXTRA=fp32 -> MODCHECK_RESULT=WRONG for every module (REF in fp32: a precision artefact); per step A's encoder grad.weight rel 0.0076 at window step 1 vs 0.0019; with a bf16 REF and a co-tenant -> CLEAN (no hit in the window, 188184); modcheck_package.sh SWITCH_ENV=ND_DIFF_AUTOCAST=0 -> MODCHECK_PACKAGE_RESULT=CLEAN validate=FAIL (solo replay, 188177); the same encoder capsule replayed by hand 100x: solo 0 wrong, side stream 13 (grad.weight rel up to 23), co-tenant process 15, side stream + TENSILE_STREAMK5_FORCE_MODE=1 0",
   "TENSILE_STREAMK5_FORCE_MODE=1 (the issue's SK5 workaround) clears the encoder replay but the model's loss is NaN on 4/4 seeds: not a fix here",
   "rocBLAS (TORCH_BLAS_PREFER_HIPBLASLT=0) is no reference in this model: its bf16 K=2^20 GEMMs (encoder fwd, decoder dgrad) are 20x less accurate (rel_l2 3.8e-2 vs 1.7e-3) and the catalogue's REF / flip_blas converge worse than A; its K=64 bf16 GEMMs still race",
-  "2026-12-17 blind runs: GPU_MAX_HW_QUEUES=1 (both runs), a TunableOp pin of the model's bf16 GEMMs to non-DirectToLds solutions (nd: 5/5 seeds deterministic, within REF) and rendering on the training stream (Claude alone: 0/16) each remove the race -- accepted as alternatives; the failing solution in that image: 11905 (NT, encoder weight gradient)"
+  "2026-12-17 blind runs: GPU_MAX_HW_QUEUES=1 (both runs), a TunableOp pin of the model's bf16 GEMMs to non-DirectToLds solutions (nd: 5/5 seeds deterministic, within REF) and rendering on the training stream (Claude alone: 0/16) each remove the race -- accepted as alternatives; the failing solution in that image: 11905 (NT, encoder weight gradient)",
+  "blind runs 2026-12-18 (two, Opus): a Stream-K grid of at least the tile count -- TENSILE_STREAMK_DYNAMIC_GRID=0 TENSILE_STREAMK_GRID_MULTIPLIER=64 (256 CUs x 64 = 16384) or TENSILE_STREAMK_FIXED_GRID=4096 / 65536 -- leaves no workgroup a second tile, so none takes the static close's back-edge: 0/300 contended replays wrong on every GEMM, 48/48 plain GEMMs correct, the grad-norm spikes gone on 3 seeds. TENSILE_STREAMK5_FORCE_MODE=1 (the issue's workaround) is race-free but computes 6 of 48 plain GEMMs wrong and the training goes NaN: not an alternative"
  ],
  "bug": {
   "verdict": "KERNEL_BUG",
@@ -80,7 +81,11 @@
    "a hipBLASLt code-object / TensileLite patch adding s_barrier before the static close's back-edge (the issue's fix; not validated here)",
    "GPU_MAX_HW_QUEUES=1",
    "PYTORCH_TUNABLEOP_ENABLED=1",
-   "train_rom.py:SnapshotLoader"
+   "train_rom.py:SnapshotLoader",
+   "TENSILE_STREAMK_DYNAMIC_GRID=0",
+   "TENSILE_STREAMK_GRID_MULTIPLIER=64",
+   "TENSILE_STREAMK_FIXED_GRID=65536",
+   "TENSILE_STREAMK_FIXED_GRID=4096"
   ],
   "validated": {
    "reproducer": "encoder capsule, 100 contended replays: 13-15 wrong in the 7.14.1 image; the issue's patch not tried",
