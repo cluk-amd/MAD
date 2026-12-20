@@ -159,7 +159,7 @@ def main(argv=None):
     if not res.startswith("CONVERGE_RESULT=DIVERGE"):
         return refuse("the wave is not DIVERGE (%s): no gap proven on the model" % res[:80])
     arm = {c: wave_lines(a.wave, "flip_" + c, a.curve)[1] for c in cands}
-    mod_ok = {c: closes(arm[c]) for c in cands}
+    mod_ok = {c: closes(arm[c], res) for c in cands}
     order = [c for c in ORDER if c in cands] + [c for c in cands if c not in ORDER]
     status = {c: "reproducer %s, model %s" % ("CLEAN" if rep_ok[c] else "not CLEAN", "closes" if mod_ok[c] else
                                                ("no arm" if not arm[c] else "does not close")) for c in order}

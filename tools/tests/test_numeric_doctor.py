@@ -97,6 +97,25 @@ class ProfileTest(unittest.TestCase):
                                                         profile.name).read_text()).group(1)
                 self.assertIn(f"SCHED={sched} ", info.stdout, profile.name)
 
+    def test_nd_art_and_nd_repo_stay_literal_in_any_quoting(self) -> None:
+        lines = {"A1": "'AITER_JIT_DIR=$ND_ART/aiter_jit'", "A2": '"X=$ND_ART/x Y=${ND_REPO}/y"',
+                 "A3": "$ND_ART/plain", "A4": '"H=$ND_ART_HOST/h"'}
+        want = {"A1": "AITER_JIT_DIR=$ND_ART/aiter_jit", "A2": "X=$ND_ART/x Y=$ND_REPO/y",
+                "A3": "$ND_ART/plain", "A4": "H=/art/h"}
+        with tempfile.TemporaryDirectory() as d:
+            env = Path(d) / "p.env"
+            env.write_text("SCHED=local\nRUNTIME=native\nND_ART_HOST=/art\n"
+                           + "".join(f"{k}={v}\n" for k, v in lines.items()))
+            lib = ND / "scripts" / "env" / "lib.sh"
+            out = subprocess.run(["bash", "-uc", f'source "{lib}"; ND_ENV="{env}" nd_load_profile >/dev/null; '
+                                  'for k in A1 A2 A3 A4; do printf "%s=%s\\n" $k "${!k}"; done; '
+                                  'echo "ND_ART=${ND_ART-unset}"'],
+                                 capture_output=True, text=True, check=False)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        got = dict(line.split("=", 1) for line in out.stdout.splitlines())
+        self.assertEqual({k: got.get(k) for k in want}, want)
+        self.assertEqual(got.get("ND_ART"), "unset")
+
 
 class GpuSubsetTest(unittest.TestCase):
     """GPU_IDS: run on a subset of the host's GPUs (GPU 0 busy for another user). Logical ids
@@ -286,7 +305,7 @@ class ReplayCheckLabelTest(unittest.TestCase):
         fn = next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_verify_label"), None)
         self.assertIsNotNone(fn, "replay_nan_op.py has no _verify_label")
         ns: dict = {}
-        exec(compile(ast.Module([fn], []), str(self.SRC), "exec"), ns)
+        exec(compile(ast.Module([fn], []), str(self.SRC), "exec"), ns)  # nosec B102 # a function of this repo's source
         return ns["_verify_label"]
 
     def test_kinds_map_to_the_check_that_scored(self) -> None:

@@ -53,6 +53,8 @@ if [ "$OPCAP" = 1 ]; then NAME=${NAME:-repro-op-$mod}; else NAME=${NAME:-repro-m
 P=$ART/$NAME; V=$ART/verify/$NAME.$ND_JOB_TAG; host=$(hostname -s)
 rm -rf "$P" && mkdir -p "$P/capsule" "$P/scripts" || nd_die "cannot create $P"
 cp -- "$CAPSULE" "$P/capsule/" && cp -- "$ND_REPO_HOST/scripts/modcheck_replay.py" "$P/scripts/"
+# the run's command line: the replay reruns the script's setup under it, not under parse_args()' defaults
+[ -f "$CAPSULE.argv" ] && { cp -- "$CAPSULE.argv" "$P/capsule/" || nd_die "cannot copy $CAPSULE.argv"; }
 [ "$OPCAP" = 1 ] && { cp -- "$ND_REPO_HOST/scripts/op_replay.py" "$ND_REPO_HOST/scripts/diff_tap/nd_opcheck.py" "$P/scripts/" \
   || nd_die "cannot copy the op replay"; }
 ship_runtime "$P" || nd_die "ship_runtime failed"

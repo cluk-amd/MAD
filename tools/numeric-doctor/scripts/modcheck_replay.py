@@ -61,21 +61,76 @@ FLOORS = {"bfloat16": 0.02, "float16": 0.005}
 LOAD_ELEMS = 64 << 20
 
 
+# calls that set a process up, run whatever object they are called on (`torch.manual_seed(...)`)
+SETUP_CALLS = ("manual_seed", "seed", "set_default_dtype", "set_default_device", "set_float32_matmul_precision",
+               "use_deterministic_algorithms", "filterwarnings", "simplefilter")
+
+
 def _setup_nodes(tree):
-    """The top-level statements a forward may need: imports, definitions and assignments (args, a compiled
-    function, a config dict) -- never a loop, a bare call or a __main__ block (a script without a main guard would
-    train)."""
+    """The top-level statements a forward may need: imports and definitions, the assignments whose names a
+    definition reads (args, a compiled function, a config dict) and what those read in turn, a method call on such
+    an object (`p.add_argument(...)`), an assignment into a module's settings (`torch.backends....allow_tf32 = x`) and
+    the SETUP_CALLS. Never a loop, a __main__ block, a call of a plain name (`main()`), nor an assignment or a call
+    nothing reads: a script without a main guard would train (`trainer.train()`), start its loader thread
+    (`data = Loader(...)`, 2026-12-19) or join a process group inside the replay."""
     import ast
-    keep = (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Assign, ast.AnnAssign)
-    out = []
-    for n in tree.body:
-        if isinstance(n, keep):
-            out.append(n)
-        elif isinstance(n, ast.Expr) and isinstance(n.value, ast.Call) and isinstance(n.value.func, ast.Attribute):
-            # a method call configures an object the script made (`p.add_argument(...)`, `torch.manual_seed(...)`);
-            # a call of a plain name (`main()`, `train()`) is the run itself: skipped
-            out.append(n)
-    return out
+
+    def loads(node):
+        return {x.id for x in ast.walk(node) if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Load)}
+
+    def root(e):
+        while isinstance(e, (ast.Attribute, ast.Subscript, ast.Call, ast.Starred)):
+            e = e.func if isinstance(e, ast.Call) else e.value
+        return e.id if isinstance(e, ast.Name) else None
+
+    def bound(t):              # (names an assignment binds, roots of the objects it assigns into)
+        if isinstance(t, ast.Name):
+            return {t.id}, set()
+        if isinstance(t, (ast.Tuple, ast.List)):
+            out = [bound(x) for x in t.elts]
+            return set().union(*(a for a, _ in out)), set().union(*(b for _, b in out))
+        return set(), {root(t)} - {None}
+
+    defs = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+
+    def free(d):               # the globals a definition reads: not its parameters, not its locals
+        if isinstance(d, ast.ClassDef):
+            out = set().union(*(loads(x) for x in d.bases + d.keywords + d.decorator_list))
+            for b in d.body:
+                out |= free(b) if isinstance(b, defs) else loads(b)
+            return out
+        a = d.args
+        local = {x.arg for x in a.posonlyargs + a.args + a.kwonlyargs + [a.vararg, a.kwarg] if x}
+        local |= {x.id for x in ast.walk(d) if isinstance(x, ast.Name) and not isinstance(x.ctx, ast.Load)}
+        local -= {g for x in ast.walk(d) if isinstance(x, (ast.Global, ast.Nonlocal)) for g in x.names}
+        head = set().union(*(loads(x) for x in a.defaults + [k for k in a.kw_defaults if k] + d.decorator_list))
+        return (set().union(*(loads(x) for x in d.body)) - local) | head
+    imports = {(a.asname or a.name).split(".")[0] for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))
+               for a in n.names}
+    need = set().union(*(free(n) for n in tree.body if isinstance(n, defs)))
+    kept = {id(n) for n in tree.body if isinstance(n, defs + (ast.Import, ast.ImportFrom))}
+    grew = True
+    while grew:
+        grew = False
+        for n in tree.body:
+            if id(n) in kept:
+                continue
+            if isinstance(n, (ast.Assign, ast.AnnAssign)):
+                names, into = set(), set()
+                for t in (n.targets if isinstance(n, ast.Assign) else [n.target]):
+                    a, b = bound(t)
+                    names, into = names | a, into | b
+                keep = (names & need) or (into & (need | imports))
+            elif isinstance(n, ast.Expr) and isinstance(n.value, ast.Call) and isinstance(n.value.func, ast.Attribute):
+                r = root(n.value.func)
+                keep = n.value.func.attr in SETUP_CALLS or (r in need and r not in imports)
+            else:
+                keep = False
+            if keep:
+                kept.add(id(n))
+                need |= loads(n)
+                grew = True
+    return [n for n in tree.body if id(n) in kept]
 
 
 def _model_src(capsule):
@@ -107,7 +162,7 @@ def _model_src(capsule):
         try:
             for node in _setup_nodes(tree):
                 try:
-                    exec(compile(ast.Module(body=[node], type_ignores=[]), f, "exec"), mod.__dict__)
+                    exec(compile(ast.Module(body=[node], type_ignores=[]), f, "exec"), mod.__dict__)  # nosec B102
                 except (Exception, SystemExit):           # noqa: BLE001 -- a step that needs the data / the loop
                     pass
         finally:
@@ -334,7 +389,7 @@ def module_src(path):
             except Exception:                                          # noqa: BLE001
                 return type(name, (), {"__setstate__": lambda self, st: None, "__module__": mod})
     pm = types.SimpleNamespace(Unpickler=Unpickler, load=pickle.load, __name__="pickle")
-    r = torch.load(path, map_location="cpu", weights_only=False, pickle_module=pm)
+    r = torch.load(path, map_location="cpu", weights_only=False, pickle_module=pm)  # nosec B614 # our own capsule
     print("MODSRC %s %s" % (r.get("module_file") or "-", r.get("module_class") or "-"))
 
 
@@ -452,7 +507,7 @@ def main(argv=None):
             print("modcheck_replay: --dynamic not applied: %r" % (e,))
     if not os.path.basename(a.capsule).startswith("opcheck_"):     # an op capsule holds no model class
         _model_src(a.capsule)
-    rec = torch.load(a.capsule, map_location="cpu", weights_only=False)
+    rec = torch.load(a.capsule, map_location="cpu", weights_only=False)  # nosec B614 # our capsule: a module
     applied, na = switches()
     if is_op(rec):
         return _op().replay(torch, rec, a, dev, applied, na)

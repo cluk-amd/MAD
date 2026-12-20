@@ -50,7 +50,7 @@ _K = int(os.environ.get("ND_DIFF_TELEMETRY_K", "4"))
 _CAP = 1 << 20                       # elements projected per tensor (a fixed-stride subsample above it)
 _MIN = int(os.environ.get("ND_DIFF_TELEMETRY_MIN", "256"))   # smaller tensors (local shards) are not recorded
 _T = {"step": 0, "names": None, "mods": None, "acc": {}, "hooks": False, "opts": [], "file": None, "gacc": {},
-      "early": False, "announced": False, "stepped": 0, "pv": {}, "mopt": {}, "mseen": set(), "mpatched": False}
+      "early": False, "hooked": set(), "announced": False, "stepped": 0, "pv": {}, "mopt": {}, "mseen": set(), "mpatched": False}
 
 
 def _say(msg):
@@ -412,6 +412,7 @@ def _pre(opt, args, kwargs):
         _discover(torch, opt)
     if first and not _T["announced"]:
         _guard(_announce, torch)
+        _guard(_grad_hooks, torch, [(_pname(p), p) for p in _all_params()])
     _guard(nd_lockstep.opt_pre, torch, opt, _T["step"], _T["names"])
     if not first:
         return
@@ -438,17 +439,19 @@ def _pre(opt, args, kwargs):
     _guard(nd_lockstep.check, torch, _T["step"], os.environ["ND_DIFF_OUT"])
 
 
-def _grad_hooks(torch, root):
-    """At the first forward call: every parameter of the model gets a post-accumulate-grad hook, so the telemetry
-    reads each gradient as backward wrote it -- BEFORE the script's clip_grad_norm_ (read in the optimizer's
-    pre-hook, a x8 gradient on one weight inflated the global norm, clipping shrank every gradient and the record
-    said GLOBAL instead of naming the weight, 2026-12-16). FSDP2 runs these hooks on the sharded gradient, after
-    the reduce-scatter."""
-    _T["early"] = True
+def _grad_hooks(torch, params):
+    """Every trainable parameter of (name, parameter) pairs not hooked yet gets a post-accumulate-grad hook, so the
+    telemetry reads each gradient as backward wrote it -- BEFORE the script's clip_grad_norm_ (read in the
+    optimizer's pre-hook, a x8 gradient on one weight inflated the global norm, clipping shrank every gradient and
+    the record said GLOBAL instead of naming the weight, 2026-12-16). FSDP2 runs these hooks on the sharded
+    gradient, after the reduce-scatter. Called at each forward until one hooks a parameter (a frozen teacher or a
+    loss module may run first), then once with the optimizer's parameters at its first step (an EMA model or a
+    submodule called first hooked only part of the model: the rest is read before clipping from step 1 on)."""
     n = nm_ = 0
-    for name, p in root.named_parameters():
-        if not p.requires_grad:
+    for name, p in params:
+        if not p.requires_grad or id(p) in _T["hooked"]:
             continue
+        _T["hooked"].add(id(p))
         if hasattr(p, "main_grad"):           # Megatron DDP: .grad is a placeholder; read after prepare_grads
             nm_ += 1
             continue
@@ -457,12 +460,15 @@ def _grad_hooks(torch, root):
 
         def hook(par, _n=nm):
             if _on() and par.grad is not None and not nd_lockstep.BUSY[0]:
+                n = _pname(par) if _T["names"] and id(par) in _T["names"] else _n
                 with torch.no_grad():
-                    _T["gacc"][_n] = _summ(torch, _n, par.grad)
+                    _T["gacc"][n] = _summ(torch, n, par.grad)
         p.register_post_accumulate_grad_hook(hook)
         n += 1
-    _say("telemetry: gradients read before clipping (%d parameters hooked%s)" % (
-        n, "; %d with a Megatron main_grad: read from the main parameters after the grad sync" % nm_ if nm_ else ""))
+    if n or nm_:
+        _T["early"] = True
+        _say("telemetry: gradients read before clipping (%d parameters hooked%s)" % (
+            n, "; %d with a Megatron main_grad: read from the main parameters after the grad sync" % nm_ if nm_ else ""))
 
 
 def _data(mod, args):
@@ -474,7 +480,7 @@ def _data(mod, args):
     if not _T["mpatched"]:
         _guard(_patch_megatron, torch)
     if not _T.get("early"):
-        _guard(_grad_hooks, torch, mod)
+        _guard(_grad_hooks, torch, mod.named_parameters())
     rec = nd_collcheck.data_fingerprint(torch, args, _T["step"])
     if rec is not None:
         if _T["file"] is None:

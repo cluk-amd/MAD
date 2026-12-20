@@ -61,7 +61,12 @@ def spikes(sa, sr, floor):
         for t, x in v:
             if x > thr and x > floor:
                 found.append((k, t, x, med, len(v), sum(1 for _, y in v if y > thr)))
-    return sorted(found, key=lambda f: -f[2] / max(f[3], 1e-30))
+    return sorted(found, key=lambda f: -times(f[2], f[3]))
+
+
+def times(x, med):
+    """x as a multiple of its median: inf for a result exact (rel 0) on its other steps."""
+    return x / med if med > 0 else float("inf")
 
 
 def load(path):
@@ -116,13 +121,13 @@ def main(argv=None):
             worst = (k, ratio)
     sp = spikes(load_steps(a.a), load_steps(a.ref), a.floor) if keys else []
     for k, t, x, med, n, cnt in sp[:10]:
-        print("MODCHECK_SPIKE module=%s result=%s step=%s rel=%.4g median=%.4g x%.2f" % (k[0], k[1], t, x, med, x / med))
+        print("MODCHECK_SPIKE module=%s result=%s step=%s rel=%.4g median=%.4g x%.2f" % (k[0], k[1], t, x, med, times(x, med)))
     if not keys:
         print("MODCHECK_RESULT=NO_OVERLAP")
     elif not worst and sp:
         k, t, x, med, n, cnt = sp[0]
         print("MODCHECK_RESULT=WRONG module=%s result=%s step=%s rel=%.4g x%.2f intermittent=%d/%d  (one call off, the "
-              "others right: replay it under contention -- step4-lockstep.md)" % (k[0], k[1], t, x, x / med, cnt, n))
+              "others right: replay it under contention -- step4-lockstep.md)" % (k[0], k[1], t, x, times(x, med), cnt, n))
     elif worst:
         k, ratio = worst
         c = ca.get(k)

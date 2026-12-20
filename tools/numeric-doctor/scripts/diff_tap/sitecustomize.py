@@ -21,8 +21,9 @@
 #                             token is a divergence; inputs unverified), a float tensor as an fwd record.
 #   ND_DIFF_TAP=<list>        restrict the taps: gen,step,fwd (default gen,step).
 #   One record = one host read of the outputs the caller is about to read anyway (gen); the step tap's scalars
-#   stay on the device and are read in batches (ND_DIFF_FLUSH steps, default 100; 1 in check mode): no host sync
-#   per training step, which would serialise the step with a loader's stream and hide a race (_defer below).
+#   stay on the device and are read in batches (ND_DIFF_FLUSH steps, default 100; 1 in check mode), at exit and on
+#   SIGTERM: no host sync per training step, which would serialise the step with a loader's stream and hide a race
+#   (_defer below). A run killed by SIGKILL (the OOM killer) loses the unread batch: ND_DIFF_FLUSH=1 for that.
 #
 # CHECK MODE (ND_DIFF_REF=<reference outputs.jsonl>, ND_DIFF_THR=<diff.json from output_diff.py --json>):
 #   each record is judged against the reference's record of the same index as it is written; a divergence prints
@@ -550,8 +551,8 @@ def _patch_hf(mod):
 # the two overlap (2026-12-16, a kernel beside a data loader: the tapped run converged like the good one).
 # The step tap keeps each scalar on its device (a detached 0-dim tensor; no kernel unless it is not fp32 or a
 # view of something larger) and reads them all at once every ND_DIFF_FLUSH steps (default 100; 1 in check mode,
-# ND_DIFF_REF, which judges each record as it comes), after ND_DIFF_FLUSH_SEC seconds (60), and at exit -- one
-# sync per batch, not per step. The records and their order are the same as a per-step read's.
+# ND_DIFF_REF, which judges each record as it comes), after ND_DIFF_FLUSH_SEC seconds (60), at exit and on SIGTERM
+# -- one sync per batch, not per step. The records and their order are the same as a per-step read's.
 _FLUSH = max(1, int(os.environ.get("ND_DIFF_FLUSH") or (1 if _REF else 100)))
 _FLUSH_SEC = float(os.environ.get("ND_DIFF_FLUSH_SEC") or 60)
 _PEND = {"q": [], "steps": 0, "t": None}
@@ -576,6 +577,28 @@ def _defer(torch, i, field, t):
         due = _PEND["steps"] >= _FLUSH or now - _PEND["t"] >= _FLUSH_SEC
     if due:
         _flush_steps()
+
+
+def _flush_on_term():
+    """SIGTERM skips atexit -- torchrun stopping the ranks after one failed, a Slurm cancel, diff_wave.sh's
+    ARM_TIMEOUT -- and the queued steps are the last ones, the ones that matter: flush them, then do what the previous
+    handler would. SIGKILL (the OOM killer) cannot be caught: ND_DIFF_FLUSH=1 writes every step as it comes."""
+    import signal
+    try:
+        prev = signal.getsignal(signal.SIGTERM)
+
+        def on_term(sig, frame):
+            if _LOCK.acquire(timeout=5):     # the signal may land while this thread holds it (in _defer)
+                _LOCK.release()
+                _flush_steps()
+            if callable(prev):
+                return prev(sig, frame)
+            if prev != signal.SIG_IGN:
+                signal.signal(sig, signal.SIG_DFL)
+                os.kill(os.getpid(), sig)
+        signal.signal(signal.SIGTERM, on_term)
+    except (ValueError, OSError) as e:       # not the main thread: atexit only
+        _say("step tap: no SIGTERM flush (%r)" % e)
 
 
 def _flush_steps():
@@ -716,6 +739,7 @@ def _patch_torch(torch):
         CG.clip_grad_norm_ = clip_grad_norm_
         U.clip_grad_norm_ = clip_grad_norm_
         atexit.register(_flush_steps)       # registered after torch's own exit handlers: runs before them
+        _flush_on_term()
         _say("tap on Tensor.backward / clip_grad_norm_ (pid %d; no host read per step: flushed every %d steps%s)"
              % (os.getpid(), _FLUSH, ", check mode" if _REF else ""))
     if _FUNC:

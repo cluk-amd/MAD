@@ -200,6 +200,11 @@ check("HF Trainer dicts: loss by index", r["loss"] == {0: 2.0, 1: 1.9, 2: 1.8, 3
 cv = text("curve.csv", ["step,loss,eval_acc", "0,3.0,0.1", "10,2.5,0.2", "20,2.2,0.3"])
 r = cc.load_run(cv)
 check("CSV with a step column", r["loss"][10] == 2.5 and r["eval_acc"][20] == 0.3, r)
+cv = text("curve_gs.csv", ["train/global_step,loss", "0,3.0", "10,2.5"])
+r = cc.load_run(cv)
+check("CSV with a global_step column", r.get("loss") == {0: 3.0, 10: 2.5}, r)
+cv = text("curve_ns.csv", ["steps_per_s,loss", "1.5,3.0"])
+check("CSV without a step column is read as a log, not a crash", isinstance(cc.load_run(cv), dict))
 
 own = text("own.log", ["it=%d val=%.2f" % (t, 1.0 + t) for t in range(3)])
 r = cc.load_run(own, [("loss", r"it=(\d+) val=" + cc.NUM)])

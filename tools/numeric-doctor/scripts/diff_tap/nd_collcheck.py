@@ -2,9 +2,10 @@
 # installed by nd_train_tap.py when torch is imported; no model edit (`step4-lockstep.md`, `step4-distributed.md`).
 #
 # COLLECTIVE CHECK (ND_DIFF_COLLCHECK=1, in the lockstep window -- ND_DIFF_LOCKSTEP_FROM / _STEPS, also without
-# lockstep): every torch.distributed all_reduce, reduce_scatter_tensor / _single and all_gather_into_tensor / _single
-# call (FSDP2's gradient reduce-scatter and parameter all-gather, a hand-written all-reduce), and DDP's bucket all-reduce (a comm
-# hook, registered when DistributedDataParallel is built), records on each rank K random-sign projections of its
+# lockstep; the steps the telemetry tap counts, so ND_DIFF_TELEMETRY too): every torch.distributed all_reduce,
+# reduce_scatter_tensor / _single and all_gather_into_tensor / _single call (FSDP2's gradient reduce-scatter and
+# parameter all-gather, a hand-written all-reduce), and DDP's bucket all-reduce (a comm hook on DDP's own process
+# group, registered when DistributedDataParallel is built), records on each rank K random-sign projections of its
 # input and of its output: <out>/collcheck.jsonl (rank 0) / collcheck.r<rank>.jsonl. The signs are seeded by the
 # call's sequence number and length -- the same on every rank, every arm -- and a projection is linear, so a
 # correct SUM all-reduce has out = sum of the ranks' in (per projection), a reduce-scatter's rank-r output the sum
@@ -91,6 +92,9 @@ def _base(op, seq, group_ranks, x, red=None):
 def install(torch):
     if os.environ.get("ND_DIFF_COLLCHECK") != "1":
         return
+    if not os.environ.get("ND_DIFF_TELEMETRY"):   # the window is the telemetry tap's step count (diff_wave.sh sets it)
+        _say("collective check: WARNING ND_DIFF_TELEMETRY is not set -- no step counter, nothing will be recorded "
+             "(ND_DIFF_TELEMETRY=1000000000 ND_DIFF_TELEMETRY_ACT=0 counts steps at no cost)")
     import torch.distributed as dist
     o_ar = dist.all_reduce
 
@@ -154,37 +158,62 @@ def install(torch):
         if hasattr(dist, name):
             setattr(dist, name, make(getattr(dist, name)))
 
-    # DDP all-reduces its gradient buckets from C++: a comm hook (the default one's arithmetic: divide by the world
-    # size, all-reduce SUM) that also records
+    # DDP all-reduces its gradient buckets from C++: a comm hook on DDP's own process group (the default hook's
+    # arithmetic: divide by the group's size, all-reduce SUM on the group -- a TP/PP run's DDP group is not WORLD)
+    # that also records in the window. DDP takes one comm hook: the run's own (register_comm_hook /
+    # register_builtin_comm_hook after construction) replaces this arithmetic and is not recorded.
     try:
         from torch.nn.parallel import DistributedDataParallel as DDP
-        oinit = DDP.__init__
+        oinit, oreg, obuiltin = DDP.__init__, DDP.register_comm_hook, getattr(DDP, "_register_builtin_comm_hook", None)
+
+        def hook(box, bucket):
+            if box["user"] is not None:
+                st, h = box["user"]
+                return h(st, bucket)
+            pg, t = box["group"], bucket.buffer()
+            t.div_(dist.get_world_size(pg))
+            rec = None
+            if _active():
+                seq, n = _next_seq(dist, pg), t.numel()
+                if n <= _MAX:
+                    r = _signs(torch, seq, n, t.device)
+                    rec = (dict(_base("all_reduce", seq, _ranks(dist, pg), t, "ReduceOp.SUM"), inp=_proj(torch, r, t),
+                                via="ddp"), r)
+            fut = o_ar(t, group=pg, async_op=True).get_future()
+
+            def done(f):
+                out = f.value()[0]
+                if rec is not None:
+                    d, r = rec
+                    d["out"] = _proj(torch, r, out)
+                    _write(d)
+                return out
+            return fut.then(done)
 
         def __init__(self, *a, **kw):
             oinit(self, *a, **kw)
+            self._nd_collcheck = {"group": getattr(self, "process_group", None) or dist.group.WORLD, "user": None}
+            oreg(self, self._nd_collcheck, hook)
 
-            def hook(state, bucket):
-                t = bucket.buffer()
-                t.div_(dist.get_world_size())
-                rec = None
-                if _active():
-                    seq, n = _next_seq(dist, None), t.numel()
-                    if n <= _MAX:
-                        r = _signs(torch, seq, n, t.device)
-                        rec = (dict(_base("all_reduce", seq, _ranks(dist, None), t, "ReduceOp.SUM"), inp=_proj(torch, r, t),
-                                    via="ddp"), r)
-                fut = o_ar(t, async_op=True).get_future()
+        def register_comm_hook(self, state, h):
+            box = getattr(self, "_nd_collcheck", None)
+            if box is None or box["user"] is not None:
+                return oreg(self, state, h)          # not ours, or a second call: DDP's own error
+            box["user"] = (state, h)
+            _say("collective check: the run's own DDP comm hook %s: its buckets are not checked"
+                 % getattr(h, "__name__", h))
 
-                def done(f):
-                    out = f.value()[0]
-                    if rec is not None:
-                        d, r = rec
-                        d["out"] = _proj(torch, r, out)
-                        _write(d)
-                    return out
-                return fut.then(done)
-            self.register_comm_hook(None, hook)
+        def _register_builtin_comm_hook(self, comm_hook_type):
+            if getattr(self, "_nd_collcheck", None) is None:
+                return obuiltin(self, comm_hook_type)
+            from torch.distributed.algorithms.ddp_comm_hooks import default_hooks as dh
+            h = {"ALLREDUCE": dh.allreduce_hook, "FP16_COMPRESS": dh.fp16_compress_hook}[comm_hook_type.name]
+            return register_comm_hook(self, self._nd_collcheck["group"], h)
+
         DDP.__init__ = __init__
+        DDP.register_comm_hook = register_comm_hook
+        if obuiltin is not None:
+            DDP._register_builtin_comm_hook = _register_builtin_comm_hook
     except Exception as e:                                    # noqa: BLE001
         _say("collective check: no DDP hook (%r)" % e)
     _say("collective check on: all_reduce, reduce_scatter, all_gather (tensor / single), DDP buckets (window %d-%d)"
@@ -198,6 +227,7 @@ def data_fingerprint(torch, args, step):
     for x in args:
         if torch.is_tensor(x) and not x.is_floating_point() and x.numel() > 0:
             _C["data_step"] = step
-            h = hashlib.sha1(x.detach().reshape(-1)[:65536].cpu().numpy().tobytes()).hexdigest()[:16]
+            b = x.detach().reshape(-1)[:65536].cpu().numpy().tobytes()
+            h = hashlib.sha1(b, usedforsecurity=False).hexdigest()[:16]
             return {"step": step, "kind": "data", "fp": h}
     return None

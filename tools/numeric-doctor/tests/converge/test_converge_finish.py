@@ -39,6 +39,7 @@ else:
 for name, curve in (("not DIVERGE", OK.replace("CONVERGE_RESULT=DIVERGE", "CONVERGE_RESULT=NOISE_TOO_HIGH")),
                     ("arm diverges", OK.replace("verdict=SAME", "verdict=DIVERGE")),
                     ("arm vs A same", OK.replace("vs_a=DIVERGE+", "vs_a=SAME")),
+                    ("arm moves away from REF", OK.replace("vs_a=DIVERGE+", "vs_a=DIVERGE-")),
                     ("A nondeterministic", "CONVERGE_SAME_SEED arm=A differs step=3 rel=0.1\n" + OK)):
     _, last = run(curve)
     if not last.startswith("CONVERGE_FINISH=REFUSED"):

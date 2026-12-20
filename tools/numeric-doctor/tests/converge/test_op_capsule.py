@@ -109,7 +109,7 @@ caps = sorted(x for x in os.listdir(d) if x.endswith(".pt"))
 check("capture: one capsule per wrong signature", caps == ["opcheck_addmm_1.pt", "opcheck_mm_0.pt"], caps)
 check("capture: the records name it", [r.get("capsule") for r in recs][0] == os.path.join(d, "opcheck_mm_0.pt"), recs)
 cap = os.path.join(d, "opcheck_mm_0.pt")
-c = torch.load(cap, weights_only=False)
+c = torch.load(cap, weights_only=False)  # nosec B614 # the capsule this test just wrote
 check("capsule: kind / op", c["kind"] == "op" and c["op"] == "aten.mm.out" and c["name"] == "mm", c.get("op"))
 check("capsule: transposed operand's strides kept", c["args"][1]["stride"] == [1, 32] and c["args"][1]["shape"] == [32, 1024],
       c["args"][1].get("stride"))

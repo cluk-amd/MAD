@@ -89,8 +89,9 @@ def main():
     from torch.distributed.fsdp import fully_shard
     from transformers import AutoModelForCausalLM, AutoTokenizer
     torch.manual_seed(0)
-    tok = AutoTokenizer.from_pretrained(a.model)
-    model = AutoModelForCausalLM.from_pretrained(a.model, torch_dtype=torch.float32).cuda().train()
+    tok = AutoTokenizer.from_pretrained(a.model)  # nosec B615 # the test's --model: a local copy or a name
+    model = AutoModelForCausalLM.from_pretrained(  # nosec B615 # as the tokenizer
+        a.model, torch_dtype=torch.float32).cuda().train()
     for layer in model.model.layers:
         fully_shard(layer)
     fully_shard(model)

@@ -155,8 +155,9 @@ def main():
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     torch.manual_seed(0)                                  # same everywhere; the seed only orders the data
-    tok = AutoTokenizer.from_pretrained(a.model)
-    model = AutoModelForCausalLM.from_pretrained(a.model, torch_dtype=torch.float32).cuda().train()
+    tok = AutoTokenizer.from_pretrained(a.model)  # nosec B615 # the test's --model: a local copy or a name
+    model = AutoModelForCausalLM.from_pretrained(  # nosec B615 # as the tokenizer
+        a.model, torch_dtype=torch.float32).cuda().train()
     plant(model, torch)
     if a.norm_impl == "fast":
         norm_fast(model, torch)

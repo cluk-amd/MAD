@@ -536,7 +536,7 @@ def side_main(a):
     mr._model_src(a.capsule)
     for s in a.set or []:
         _apply_set(s)
-    rec = torch.load(a.capsule, map_location="cpu", weights_only=False)
+    rec = torch.load(a.capsule, map_location="cpu", weights_only=False)  # nosec B614 # our capsule: a module
     applied, na = mr.switches()
     mr.apply_switches(torch, rec, applied)
     dev = "cuda"

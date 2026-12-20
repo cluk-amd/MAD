@@ -36,6 +36,7 @@ torch.save({"module_name": "fc", "module": m, "module_class": "tiny_faults.LowPr
             "inputs": [x], "grad_out": g, "autocast": (True, torch.bfloat16), "te_recipe": None, "device": "cpu",
             "ref64": ref, "actual": {}, "calls": 1}, path)
 PYEOF
+echo '["train.py", "--res", "64"]' > "$T/art/modcheck_fc.pt.argv"   # the run's command line, saved by the probe
 pk() { # pk <name> <env...>: run the package job; its output in $T/<name>.out
   local n=$1; shift
   (cd "$T" && env ND_REPO_HOST="$R" ND_ENV="$T/art/env.sh" ND_ART_HOST="$T/art" CAPSULE=modcheck_fc.pt NAME=$n ITERS=4 "$@" \
@@ -50,6 +51,8 @@ case "$l1|$v1" in
   *) echo "FAIL  autocast switch: $l1 | $v1"; tail -n 30 "$T/p1.out"; fails=$((fails + 1)) ;;
 esac
 [ -f "$T/art/p1/model_src/tiny_faults.py" ] && echo "PASS  model_src shipped" || { echo "FAIL  model_src not shipped"; fails=$((fails + 1)); }
+cmp -s "$T/art/modcheck_fc.pt.argv" "$T/art/p1/capsule/modcheck_fc.pt.argv" && echo "PASS  capsule argv shipped" ||
+  { echo "FAIL  capsule argv not shipped"; fails=$((fails + 1)); }
 pk p2 SWITCH_ENV=ND_DIFF_OPTIM=forloop
 v2=$(cat "$T"/art/verify/p2.*/validate.sh.*.out 2>/dev/null | grep '^VALIDATE_RESULT=' | tail -1)
 case $v2 in

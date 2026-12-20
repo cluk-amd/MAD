@@ -54,10 +54,12 @@ def spell(x):
     return "%s:%s" % (os.path.basename(m.group(1)), m.group(2)) if m else x.strip()
 
 
-def closes(arm_line):
-    """curve_compare's rule for the switch that fixes it: the arm does not diverge from REF, and does from A."""
-    return bool(arm_line) and not re.search(r"\bverdict=(DIVERGE|NO_OVERLAP|NONFINITE)\b", arm_line) \
-        and bool(re.search(r"\bvs_a=DIVERGE", arm_line))
+def closes(arm_line, res):
+    """curve_compare's rule for the switch that fixes it: the arm does not diverge from REF, and does from A in the
+    direction A diverges from REF (the other way it moves the curve away from REF, not toward it)."""
+    d = re.search(r"\bdirection=([+-])", res or "")
+    return bool(arm_line and d) and not re.search(r"\bverdict=(DIVERGE|NO_OVERLAP|NONFINITE)\b", arm_line) \
+        and bool(re.search(r"\bvs_a=DIVERGE%s(\s|$)" % re.escape(d.group(1)), arm_line))
 
 
 def main(argv=None):
@@ -94,7 +96,7 @@ def main(argv=None):
     if not res.startswith("CONVERGE_RESULT=DIVERGE"):
         print("CONVERGE_FINISH=REFUSED the wave is not DIVERGE (%s): no gap proven" % res[:80])
         return 1
-    if not closes(arm_line):
+    if not closes(arm_line, res):
         print("CONVERGE_FINISH=REFUSED arm %s does not close the gap (%s): the full path" % (a.arm, arm_line or "no line"))
         return 1
     if same_seed and "differs" in same_seed:

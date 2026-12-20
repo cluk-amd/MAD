@@ -169,6 +169,10 @@ run_arm() { # run_arm <line> <gpu list>
   [ -n "${TELEMETRY:-}" ] && envs+=(--env "ND_DIFF_TELEMETRY=$TELEMETRY")
   [ "${COLLCHECK:-0}" = 1 ] && envs+=(--env ND_DIFF_COLLCHECK=1 --env "ND_DIFF_LOCKSTEP_FROM=${LOCKSTEP_FROM:-1}" \
                                      --env "ND_DIFF_LOCKSTEP_STEPS=${LOCKSTEP_STEPS:-3}")
+  # the collective check's window counts the steps the telemetry tap counts: without TELEMETRY (or PROBE) it rides
+  # on the tap as PROBE does -- a huge interval, no activations
+  [ "${COLLCHECK:-0}" = 1 ] && [ -z "${TELEMETRY:-}" ] && [ -z "${PROBE:-}" ] && \
+    envs+=(--env "ND_DIFF_TELEMETRY=1000000000" --env ND_DIFF_TELEMETRY_ACT=0)
   if [ "${LOCKSTEP:-0}" = 1 ]; then   # REF writes each window step's starting state, the other arms load it
     envs+=(--env "ND_DIFF_LOCKSTEP=$([ "$arm" = REF ] && echo save || echo load)"
            --env "ND_DIFF_LOCKSTEP_DIR=$(rt_path "$OUT/lockstep")"
@@ -202,8 +206,10 @@ run_arm() { # run_arm <line> <gpu list>
   timeout -s TERM "${ARM_TIMEOUT:-1800}" "$ND" run --gpus "$gl" --name "nd-diff-${SLURM_JOB_ID:-$$}-$arm" "${envs[@]}" -- \
     "echo DIFF_ARM $arm env=[$envw]${REF_ARGS:+ ref_args=[$REF_ARGS]}; $cmd" > "$OUT/$arm.log" 2>&1
   local rc=$? n
+  rm -f "$ao.timeout"
   if [ "$rc" = 124 ]; then
     [ -f "$ao/outputs.jsonl" ] && mv "$ao/outputs.jsonl" "$ao/outputs.timeout.jsonl"
+    : > "$ao.timeout"   # CURVES=log reads $arm.log: the marker keeps its partial curve out of the wave too
     echo "DIFF_ARM_TIMEOUT $arm after ${ARM_TIMEOUT:-1800}s: stopped, its curve set aside (read $OUT/$arm.log: a hang?)"
   fi
   n=$(grep -cv '"kind": "meta"' "$ao/outputs.jsonl" 2>/dev/null; true)
@@ -224,16 +230,17 @@ done
 if [ -n "${PROBE:-}" ]; then
   mapfile -t CAPS < <(ls "$OUT"/A/modcheck_*.pt 2>/dev/null | grep -v '\.r[0-9]*\.pt$')
   if [ -s "$OUT/A/opcheck.jsonl" ]; then   # ops outside every module (PROBE_OPS): judged in the run itself
-    "$PY" - "$OUT/A/opcheck.jsonl" <<'PYEOF' | tee "$OUT/opprobe.txt"
+    "$PY" - "$OUT/A/opcheck.jsonl" "$ND_REPO_HOST/scripts/diff_tap" <<'PYEOF' | tee "$OUT/opprobe.txt"
 import json, sys
+sys.path.insert(0, sys.argv[2])
+from nd_opcheck import wrong as is_wrong   # the run's own verdict: a NaN rel is WRONG too
 recs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
-floor = {"torch.bfloat16": 0.02, "torch.float16": 0.005}
 worst = None
 for r in recs:
     if "error" in r:
         print("OP_PROBE op=%s ERROR %s" % (r["op"], r["error"]))
         continue
-    wrong = r["rel"] > floor.get(r["dtype"], 1e-4) or r["frac_off"] > 1e-4
+    wrong = is_wrong(r)
     where = ""
     if r.get("first_bad") is not None:
         where = " first_bad=row%d,col%d@%dB%s" % (r["first_bad"][0], r["first_bad"][1], r["first_bad_bytes"],
@@ -350,7 +357,11 @@ if [ "${SEEDS:-0}" -ge 2 ] 2>/dev/null; then
   }
   runs() { # runs <arm>: its per-seed curve files, seed order (REF from REF_FROM when set)
     local i f d=$OUT; [ "$1" = REF ] && [ -n "${REF_FROM:-}" ] && d=$REF_FROM
-    for i in $(seq 0 $((SEEDS - 1))); do f=$(cf "$d" "$1.s$i"); [ -s "$f" ] && printf '%s\n' "$f"; done
+    for i in $(seq 0 $((SEEDS - 1))); do
+      f=$(cf "$d" "$1.s$i")
+      if [ -e "$d/$1.s$i.timeout" ]; then echo "CONVERGE_WAVE_SKIP run=$1.s$i timed out: its partial curve left out" >&2
+      elif [ -s "$f" ]; then printf '%s\n' "$f"; fi
+    done
   }
   mapfile -t RA < <(runs A); mapfile -t RR < <(runs REF)
   if [ "${#RA[@]}" -eq 0 ] && [ "${#RR[@]}" -gt 0 ] && [ -z "${REF_FROM:-}" ]; then
@@ -365,7 +376,8 @@ if [ "${SEEDS:-0}" -ge 2 ] 2>/dev/null; then
   [ -n "${MIN_EFFECT:-}" ] && args+=(--min-effect "$MIN_EFFECT")   # the user's gap is smaller than 1% loss / 10% gnorm
   for x in A REF; do
     d=$OUT; [ $x = REF ] && [ -n "${REF_FROM:-}" ] && d=$REF_FROM
-    [ -s "$(cf "$d" $x.s0)" ] && [ -s "$(cf "$d" $x.d0)" ] && args+=(--same-seed "$x=$(cf "$d" $x.s0),$(cf "$d" $x.d0)")
+    [ -s "$(cf "$d" $x.s0)" ] && [ -s "$(cf "$d" $x.d0)" ] && [ ! -e "$d/$x.s0.timeout" ] && [ ! -e "$d/$x.d0.timeout" ] &&
+      args+=(--same-seed "$x=$(cf "$d" $x.s0),$(cf "$d" $x.d0)")
   done
   while IFS= read -r r; do [ -n "$r" ] && args+=(--re "$r"); done <<< "${LOGRE:-}"
   for l in "${ARMLINES[@]}"; do

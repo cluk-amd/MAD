@@ -72,6 +72,11 @@ line = last("--a", write("bfA", {k: [2e-3] * 10 for k in W}, {}), "--ref", write
 check("fp32 REF, bf16 A, no spike -> CLEAN (precision note)", line.startswith("MODCHECK_RESULT=CLEAN"), line)
 line = last("--a", write("bfB", W, {}), "--ref", write("fpS", {k: [1.3e-7] * 10 for k in W}, {}))
 check("fp32 REF, bf16 A with one spike -> WRONG intermittent", "intermittent=1/10" in line, line)
+# an exact module (a gather: rel 0 on its clean steps) with one step off: the median is 0, not a crash
+E = {(M, "out"): [0.0] * 9 + [0.4], (M, "grad_in0"): [2e-3] * 10}
+line = last("--a", write("exactA", E, {}), "--ref", write("exactR", {(M, "out"): [0.0] * 10, (M, "grad_in0"): [2e-3] * 10}, {}))
+check("rel 0 on all steps but one -> WRONG x inf", line.startswith("MODCHECK_RESULT=WRONG module=%s result=out" % M)
+      and "xinf" in line, line)
 
 print("MODCHECK_UNIT=%s %d %d" % ("FAIL" if FAILS else "PASS", N[0], len(FAILS)))
 sys.exit(1 if FAILS else 0)

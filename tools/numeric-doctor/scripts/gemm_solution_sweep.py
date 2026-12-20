@@ -476,7 +476,7 @@ def _digest_wrap(mr, torch):
         if state["n"] == 0:
             for k in sorted(res):
                 v = res[k].detach().reshape(-1).contiguous()
-                h = hashlib.sha1(v.view(torch.uint8).cpu().numpy().tobytes()).hexdigest()[:16]
+                h = hashlib.sha1(v.view(torch.uint8).cpu().numpy().tobytes(), usedforsecurity=False).hexdigest()[:16]
                 print("SOLSWEEP_DIGEST result=%s sha=%s" % (k, h), flush=True)
         state["n"] += 1
         return res
@@ -492,7 +492,7 @@ def worker(argv):
         cap, info = argv[1], argv[2]
         if not os.path.basename(cap).startswith("opcheck_"):       # an op capsule holds no model class
             mr._model_src(cap)
-        rec = torch.load(cap, map_location="cpu", weights_only=False)
+        rec = torch.load(cap, map_location="cpu", weights_only=False)  # nosec B614 # our capsule: a module
         prep = mr.prepare(torch, rec, "cuda")
         mr.run(torch, rec, "cuda", prep)
         torch.cuda.synchronize()

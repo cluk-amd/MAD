@@ -109,12 +109,17 @@ def load_run(path, res=None):
             return out
         if res is None and "," in head.split("\n", 1)[0] and "step" in head.split("\n", 1)[0].lower():
             rd = csv.DictReader(f)
-            sk = next(k for k in rd.fieldnames if k.strip().lower() == "step")
-            for r in rd:
-                for k, v in r.items():
-                    if k != sk:
-                        put(k.strip(), r[sk], v)
-            return out
+            cols = [k.strip().lower() for k in rd.fieldnames or []]
+            # `step`, else one that ends with it (`global_step`, `train/step`); none: the file is read as a log
+            sk = next((k for k, c in zip(rd.fieldnames or [], cols) if c == "step"), None) or \
+                next((k for k, c in zip(rd.fieldnames or [], cols) if re.search(r"(^|[^a-z])step$", c)), None)
+            if sk is not None:
+                for r in rd:
+                    for k, v in r.items():
+                        if k != sk:
+                            put(k.strip(), r[sk], v)
+                return out
+            f.seek(0)
         text = f.read()
     text = re.sub(r"\x1b\[[0-9;]*m", "", text)          # log colours
     pats = res if res is not None else BUILTIN_RE

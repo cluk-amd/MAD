@@ -27,6 +27,23 @@ def child(case):
                                      "autocast": ac,
                                      "deterministic": torch.are_deterministic_algorithms_enabled()}))
         return
+    if case == "teacher":                           # a frozen teacher runs first; the student is clipped hard
+        torch.manual_seed(0)
+        teacher = torch.nn.Linear(16, 1).to(dev).requires_grad_(False)
+        student = torch.nn.Sequential(torch.nn.Linear(16, 32), torch.nn.ReLU(), torch.nn.Linear(32, 1)).to(dev)
+        opt = torch.optim.SGD(student.parameters(), lr=1e-3)
+        gen, pre = torch.Generator().manual_seed(1), []
+        for _ in range(4):
+            x = torch.randn(64, 16, generator=gen).to(dev)
+            t = teacher(x)                          # before the student: the first module call
+            (student(x) - t).pow(2).mean().backward()
+            pre.append({n: p.grad.norm().item() for n, p in student.named_parameters()})
+            torch.nn.utils.clip_grad_norm_(student.parameters(), 1e-3)
+            opt.step()
+            opt.zero_grad()
+        print("PRECLIP " + json.dumps(pre))
+        print("CHILD_DONE")
+        return
     torch.manual_seed(0)
     model = torch.nn.Sequential()
     model.add_module("embed", torch.nn.Linear(16, 32))
@@ -57,6 +74,9 @@ def child(case):
         opt.step()
         opt.zero_grad()
         step[0] += 1
+    if os.environ.get("ND_TEST_TERM"):              # stopped as torchrun / Slurm / ARM_TIMEOUT stop a rank: no atexit
+        import signal
+        os.kill(os.getpid(), signal.SIGTERM)
     print("CHILD_DONE")
 
 
@@ -95,6 +115,22 @@ def main():
         o = spawn("train", d, ND_DIFF_TELEMETRY="1", **env)
         runs[tag] = os.path.join(d, "telemetry.jsonl")
         check("%s: trains with telemetry on" % tag, "CHILD_DONE" in o and os.path.isfile(runs[tag]), o)
+    d = os.path.join(tmp, "TEACHER")
+    o = spawn("teacher", d, ND_DIFF_TELEMETRY="1")
+    pre = json.loads(([ln[8:] for ln in o.splitlines() if ln.startswith("PRECLIP ")] or ["[]"])[0])
+    got = {r["step"]: r["v"] for r in (json.loads(ln) for ln in open(os.path.join(d, "telemetry.jsonl")))
+           if r["kind"] == "grad"} if os.path.isfile(os.path.join(d, "telemetry.jsonl")) else {}
+    off = [(t, n) for t in range(1, len(pre)) for n, v in pre[t].items()     # a tensor under _MIN: no record
+           if n in got.get(t, {}) and abs(got[t][n][0] - v) > 1e-4 * max(v, 1e-12)]
+    check("frozen teacher forwarded first: the student's gradients are still read before clipping (steps 1-3)",
+          len(pre) == 4 and all("0.weight" in got.get(t, {}) for t in (1, 2, 3)) and not off, (off, o[-600:]))
+    d = os.path.join(tmp, "TERM")
+    o = spawn("train", d, ND_TEST_TERM="1")
+    steps = [json.loads(ln) for ln in open(os.path.join(d, "outputs.jsonl"))] if os.path.isfile(
+        os.path.join(d, "outputs.jsonl")) else []
+    check("step tap: a run stopped by SIGTERM still writes its queued steps, and still dies of it",
+          "CHILD_DONE" not in o and [r["i"] for r in steps if r.get("kind") == "step" and "loss" in r] == list(range(5)),
+          (o, steps))
     recs = [json.loads(ln) for ln in open(runs["REF"])]
     kinds = [(r["step"], r["kind"]) for r in recs if r["kind"] != "hparam"]
     check("telemetry: an hparam record (the optimizer's settings) per step", sum(r["kind"] == "hparam" for r in recs) == 5)

@@ -86,7 +86,7 @@ def append(path, step, text):
 # on are the ones the skill already requires: TARBALL, LADDER_RESULT=, HANDOVER announced,
 # ROOT_CAUSE= / NO_ROOT_CAUSE, FIX=.
 STATUS_SCHEMA = 1
-SESSIONS_TMP = '/tmp/numeric-doctor-sessions'
+SESSIONS_TMP = '/tmp/numeric-doctor-sessions'  # nosec B108 # a shared drop box: sticky, one small status file each
 
 
 def _first(rx, entries, steps=None):
