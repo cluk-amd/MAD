@@ -54,6 +54,9 @@ alone. `<ARTIFACT_DIR>` = `<REPO_ROOT>/artifacts/<RUN_TAG>`. Read `converge-quic
 file only for the part toolbox.md points you to. The ladder's step bookkeeping does not apply there: no step
 start / done ledger lines and no per-step verdicts -- one ledger line per decision, as toolbox.md says.
 
+**Experimental, only when the request names the file** (an A/B of the toolbox style on a NaN): `toolbox-nan.md`
+(the whole investigation) or `step78-toolbox.md` (steps 7-8 after the ladder's step 6). Never chosen otherwise.
+
 **0. Resolve `<REPO_ROOT>` and run the gates -- ONE call, silently.** With `<SKILL_DIR>` = this file's directory, and `<RUN_SCRIPT>` if the request names it:
 
 ```bash
