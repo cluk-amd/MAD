@@ -32,8 +32,10 @@ Evidence rules: as `step78-toolbox.md` *Evidence rules* -- a clean arm needs >= 
 (`power.py`), a reference is computed where the bug cannot reach it, an intervention must keep the code path, every
 arm beside a stock arm. A rare or non-deterministic NaN (k/N well below 1, or different steps per trial): never
 trust one run either way. Stay within the compute budget. Ledger decisions in one line each: `python3
-scripts/ledger.py <ARTIFACT_DIR>/ledger.md note <step> "<what it means>"` (a `--step` job ledgers its own result
-line) -- only decisions: no step start / done lines, no per-step verdicts. Edit a file only to make a test or a fix.
+scripts/ledger.py <ARTIFACT_DIR>/ledger.md note <tag> "<what it means>"`, `<tag>` a word of your own (`repro`,
+`rootcause`, `fix`, ...), never `step<N>` -- ledger.py times `step<N>` tags as the ladder's visits and warns when
+none is open (a `--step <tag>` job ledgers its own result line) -- only decisions: no start / done lines, no
+per-step verdicts. Edit a file only to make a test or a fix.
 
 ## Running things (always available)
 
