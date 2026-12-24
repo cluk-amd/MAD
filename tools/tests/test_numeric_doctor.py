@@ -1398,6 +1398,12 @@ class ShimFileModeTest(unittest.TestCase):
                 self.assertEqual(mode, 0o644, "%s is %o" % (f.name, mode))
 
 
+class WaitScanTest(unittest.TestCase):
+    def test_self_test(self) -> None:
+        r = subprocess.run([sys.executable, str(ND / "scripts" / "waitcnt_scan.py"), "--self-test"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+
 class ReproCommandTest(unittest.TestCase):
     """nd_repro.py: which cases it takes, and what it reads from a run script, a Dockerfile and a spec."""
 
