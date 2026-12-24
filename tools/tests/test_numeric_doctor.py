@@ -1398,6 +1398,36 @@ class ShimFileModeTest(unittest.TestCase):
                 self.assertEqual(mode, 0o644, "%s is %o" % (f.name, mode))
 
 
+class KnownFixesTest(unittest.TestCase):
+    LOG = [["aaaaaaaaaa", "2026-01-05", "feat(lib): new scheduler\n\nspeeds up reductions"],
+           ["bbbbbbbbbb", "2026-01-04", "fix(lib): drain reads before the first multiply\n\nintermittent NaN in the mfma kernels"],
+           ["cccccccccc", "2026-01-03", "Fix tile offset in coalesceKernel"],
+           ["dddddddddd", "2026-01-02", "docs: financial info"]]
+
+    def run_it(self, *args, **k):
+        import contextlib
+        import io
+        m = load_script("known_fixes")
+        m.commits = k.get("commits", lambda *a: (self.LOG, False))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = m.main(list(args))
+        return rc, out.getvalue()
+
+    def test_ranks_fixes_and_leaves_the_rest_out(self) -> None:
+        rc, out = self.run_it("hipblaslt", "--since", "2026-01-01", "--words", "mfma,coalesce")
+        self.assertEqual(rc, 0)
+        self.assertEqual(re.findall(r"KNOWN_FIX (\w+)", out), ["b" * 10, "c" * 10])
+        self.assertIn("KNOWN_FIXES=2 scanned=4", out)
+
+    def test_no_network_is_one_line_not_a_crash(self) -> None:
+        def down(*a):
+            raise OSError("no route to host")
+        rc, out = self.run_it("aiter", "--since", "v1", commits=down)
+        self.assertEqual(rc, 2)
+        self.assertTrue(out.startswith("KNOWN_FIXES=ERROR"))
+
+
 class WaitScanTest(unittest.TestCase):
     def test_self_test(self) -> None:
         r = subprocess.run([sys.executable, str(ND / "scripts" / "waitcnt_scan.py"), "--self-test"], capture_output=True, text=True)
