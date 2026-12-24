@@ -714,7 +714,8 @@ class EscalateTest(unittest.TestCase):
     """result_card.py escalate: did root-causing and fixing stop short? Exit 1 = re-run steps 7-8 at a
     higher effort; the checks need no knowledge of the answer."""
 
-    def run_card(self, mutate=None, ledger: str = "VALIDATE_RESULT=PASS as shipped") -> subprocess.CompletedProcess:
+    def run_card(self, mutate=None, ledger: str = "VALIDATE_RESULT=PASS as shipped",
+                 raw_ledger: str = None) -> subprocess.CompletedProcess:
         """`ledger` is the step-8 line's text; None writes no ledger.md at all."""
         import json
 
@@ -723,7 +724,9 @@ class EscalateTest(unittest.TestCase):
             mutate(card)
         with tempfile.TemporaryDirectory() as d:
             Path(d, "result.json").write_text(json.dumps(card))
-            if ledger is not None:
+            if raw_ledger is not None:
+                Path(d, "ledger.md").write_text(raw_ledger)
+            elif ledger is not None:
                 Path(d, "ledger.md").write_text(f"2026-12-07 01:00:00  step8[G1]  {ledger}\n")
             return subprocess.run([sys.executable, str(ND / "scripts" / "result_card.py"), "escalate", d],
                                   capture_output=True, text=True)
@@ -752,6 +755,18 @@ class EscalateTest(unittest.TestCase):
         r = self.run_card(ledger="note nothing was validated")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("no VALIDATE_RESULT in the ledger", r.stdout)
+
+    def test_the_toolbox_route_validated_by_its_own_scripts_is_a_check(self) -> None:
+        """No step visits and no per-group tags in the ledger (toolbox.md): both counts are what it owes."""
+        line = "2026-12-23 01:00:00  fix  patched kernel right on 3 seeds\n"
+        r = self.run_card(raw_ledger=line)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("CHECK: no VALIDATE_RESULT line (the toolbox route)", r.stdout)
+        for gap in ("reproducer", "model"):
+            r = self.run_card(lambda c: c["fix"]["validated"].update({gap: "-"}), raw_ledger=line)
+            self.assertEqual(r.returncode, 1, gap + r.stdout + r.stderr)
+        r = self.run_card(raw_ledger="2026-12-23 01:00:00  step8  start\n" + line)      # the ladder
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
 
     def test_a_missing_ledger_is_a_check_not_an_escalation(self) -> None:
         r = self.run_card(ledger=None)

@@ -68,7 +68,7 @@ python3 "$R/scripts/gpu_check.py"                    # GPU gate: no torch needed
 python3 "$R/scripts/framework_check.py" <RUN_SCRIPT>  # PyTorch gate: only if <RUN_SCRIPT> is known
 ```
 
-In the same turn, read `<SKILL_DIR>/reference/rules.md` and `<SKILL_DIR>/reference/step1-ask.md` whole in one `cat` (rule 9); env.md gets its own call, in step 1.
+In the same turn, read `<SKILL_DIR>/reference/rules.md` and `<SKILL_DIR>/reference/step1-ask.md` whole, one call each (together they pass one call's output limit); env.md gets its own call, in step 1.
 (A convergence gap does not come here: *The ladder*'s first paragraph.)
 
 `REPO_ROOT` is the first match, verbatim. **`NONE` or a `MISSING` line: stop and ask**
